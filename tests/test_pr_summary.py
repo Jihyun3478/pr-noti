@@ -290,6 +290,35 @@ def test_cli_reports_github_errors_without_traceback(monkeypatch, env, capsys):
     assert "404" in capsys.readouterr().err
 
 
+def test_forged_state_comment_cannot_suppress_the_summary(http, monkeypatch):
+    """Through the real github client: a marked comment by someone else is not state."""
+    forged_body = github.build_state_body(
+        {"channel": "CEVIL", "thread_ts": "6.6", "last_sha": "f" * 40})
+    created, posted = [], []
+
+    def handler(call):
+        url, method = call["url"], call["method"]
+        if method == "GET" and url.endswith("/pulls/12"):
+            return FakeResponse(200, make_pr())
+        if method == "GET" and url.endswith("/issues/12/comments"):
+            return FakeResponse(200, [{"id": 1, "body": forged_body, "user": {"login": "mallory"}}])
+        if method == "GET" and url.endswith("/pulls/12/files"):
+            return FakeResponse(200, FILES)
+        if method == "POST" and url.endswith("/issues/12/comments"):
+            created.append(call["json"]["body"])
+            return FakeResponse(201, {"id": 2})
+        raise AssertionError("unexpected call {} {}".format(method, url))
+
+    http.handler = handler
+    monkeypatch.setattr(llm, "call_json", lambda *a, **k: GOOD_LLM)
+    monkeypatch.setattr(slack, "post_message",
+                        lambda channel, *a, **k: posted.append(channel) or "1.1")
+
+    assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
+    assert posted == [CHANNEL]  # the forged thread_ts did not suppress the summary
+    assert github.parse_state_body(created[0])["channel"] == CHANNEL  # own comment, not the forged one
+
+
 def test_state_save_failure_is_reported_and_raised(env, monkeypatch, capsys):
     def fail(repo, pr, **kv):
         raise GitHubError("PATCH ... HTTP 500", status_code=500)
@@ -318,6 +347,7 @@ def test_summary_job_condition_and_thin_steps():
     condition = " ".join(job["if"].split())
     assert "github.event.action == 'opened'" in condition
     assert "github.event.action == 'ready_for_review'" in condition
+    assert "github.event.action == 'synchronize'" in condition
     assert "!github.event.pull_request.draft" in condition
     runs = [s["run"] for s in job["steps"] if "run" in s]
     assert any("python -m tools.pr_summary" in r for r in runs)

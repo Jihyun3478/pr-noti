@@ -18,8 +18,13 @@ concurrency:
 jobs:
   summary:
     # New (or newly ready) non-draft PR -> post the summary and open the Slack thread.
+    # Also runs on synchronize: if the `opened` run was replaced while queued (GitHub keeps
+    # only one pending run per concurrency group), the first push still creates the thread.
+    # Once a thread exists tools.pr_summary exits immediately, so extra runs are no-ops.
+    # It runs in parallel with `commits`; see tests/test_pr_noti_flow.py for why that is safe.
     if: >-
-      (github.event.action == 'opened' || github.event.action == 'ready_for_review')
+      (github.event.action == 'opened' || github.event.action == 'ready_for_review'
+      || github.event.action == 'synchronize')
       && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
