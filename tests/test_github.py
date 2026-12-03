@@ -139,6 +139,16 @@ def test_graphql_returns_data_and_raises_on_errors(http):
         github.graphql("query { x }")
 
 
+@pytest.mark.parametrize("query", [
+    "mutation { addComment(input: {}) { clientMutationId } }",
+    "  \n mutation Resolve($id: ID!) { resolveReviewThread(input: {threadId: $id}) { clientMutationId } }",
+])
+def test_graphql_refuses_mutations(http, query):
+    with pytest.raises(GitHubError, match="mutation"):
+        github.graphql(query)
+    assert http.calls == []
+
+
 # ---- PR state -----------------------------------------------------------
 
 def state_comment(comment_id, state, header=github.STATE_HEADER):

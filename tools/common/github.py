@@ -193,7 +193,11 @@ def list_issue_comments(repo, pr):
 
 
 def graphql(query, variables=None):
-    resp = _send("POST", GRAPHQL_URL, json_body={"query": query, "variables": variables or {}})
+    """Run a read-only GraphQL query. Mutations are refused: GraphQL is always sent
+    as POST, so this guard keeps "read-only" experiments genuinely read-only."""
+    if re.match(r"\s*mutation\b", query):
+        raise GitHubError("refusing to send a GraphQL mutation")
+    resp =_send("POST", GRAPHQL_URL, json_body={"query": query, "variables": variables or {}})
     payload = resp.json()
     if payload.get("errors"):
         messages = "; ".join(str(err.get("message", "unknown")) for err in payload["errors"])
