@@ -1,0 +1,269 @@
+"""GitHub REST/GraphQL client plus PR state storage in a single PR comment.
+
+The token is read from GITHUB_TOKEN at call time and is only ever sent in the
+Authorization header to api.github.com. It is never logged or put in errors.
+"""
+
+import json
+import os
+import re
+import sys
+import time
+
+import requests
+
+API_ROOT = "https://api.github.com"
+GRAPHQL_URL = API_ROOT + "/graphql"
+TIMEOUT_SECONDS = 30
+MAX_RETRIES = 2  # retries after the first attempt
+MAX_WAIT_SECONDS = 60
+PER_PAGE = 100
+
+STATE_HEADER = "🔗 Slack 스레드 연결됨"
+STATE_MARKER = "<!-- gh-noti:state"
+STATE_KEYS = frozenset({"channel", "thread_ts", "last_sha", "summarized_sha"})
+_STATE_RE = re.compile(r"<!-- gh-noti:state (\{.*?\}) -->", re.DOTALL)
+
+
+class GitHubError(Exception):
+    """A failed GitHub call. `body` holds the parsed error response, if any."""
+
+    def __init__(self, message, status_code=None, body=None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.body = body
+
+
+# --------------------------------------------------------------------------
+# HTTP layer
+# --------------------------------------------------------------------------
+
+def _token():
+    token = os.environ.get("GITHUB_TOKEN")
+    if not token:
+        raise GitHubError("GITHUB_TOKEN is not set")
+    return token
+
+
+def _resolve_url(path_or_url):
+    if path_or_url.startswith("/"):
+        return API_ROOT + path_or_url
+    if path_or_url.startswith(API_ROOT + "/"):
+        return path_or_url
+    # Never send the token anywhere except the GitHub API (e.g. a tampered Link header).
+    raise GitHubError("refusing to call a non-GitHub URL")
+
+
+def _is_retryable(resp):
+    if resp.status_code == 429 or resp.status_code >= 500:
+        return True
+    if resp.status_code == 403:
+        return resp.headers.get("X-RateLimit-Remaining") == "0" or "Retry-After" in resp.headers
+    return False
+
+
+def _retry_delay(resp, attempt):
+    retry_after = resp.headers.get("Retry-After") if resp is not None else None
+    if retry_after:
+        try:
+            return min(max(float(retry_after), 0.0), MAX_WAIT_SECONDS)
+        except ValueError:
+            pass
+    if resp is not None and resp.headers.get("X-RateLimit-Remaining") == "0":
+        reset = resp.headers.get("X-RateLimit-Reset", "")
+        if reset.isdigit():
+            return min(max(int(reset) - time.time(), 1.0), MAX_WAIT_SECONDS)
+    return min(2.0 ** attempt, MAX_WAIT_SECONDS)
+
+
+def _error_from(method, url, resp):
+    try:
+        body = resp.json()
+    except ValueError:
+        body = (resp.text or "")[:500]
+    message = body.get("message") if isinstance(body, dict) else body
+    path = url[len(API_ROOT):] if url.startswith(API_ROOT) else url
+    return GitHubError(
+        "{} {} -> HTTP {}: {}".format(method, path.split("?")[0], resp.status_code, message),
+        status_code=resp.status_code,
+        body=body,
+    )
+
+
+def _send(method, path_or_url, *, params=None, json_body=None):
+    """Send one request with up to MAX_RETRIES retries on 5xx and rate limits."""
+    url = _resolve_url(path_or_url)
+    headers = {
+        "Authorization": "Bearer " + _token(),
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    attempt = 0
+    while True:
+        try:
+            resp = requests.request(
+                method, url, headers=headers, params=params, json=json_body,
+                timeout=TIMEOUT_SECONDS,
+            )
+        except requests.RequestException as exc:
+            if attempt >= MAX_RETRIES:
+                raise GitHubError(
+                    "{} request failed: {}".format(method, type(exc).__name__)
+                ) from None
+            delay = _retry_delay(None, attempt)
+        else:
+            if resp.status_code < 400:
+                return resp
+            if not _is_retryable(resp) or attempt >= MAX_RETRIES:
+                raise _error_from(method, url, resp)
+            delay = _retry_delay(resp, attempt)
+        print(
+            "[github] transient failure, retrying in {:.0f}s (retry {}/{})".format(
+                delay, attempt + 1, MAX_RETRIES
+            ),
+            file=sys.stderr,
+        )
+        time.sleep(delay)
+        attempt += 1
+
+
+def request(method, path, *, params=None, json_body=None):
+    """Generic call returning parsed JSON (None for empty responses)."""
+    resp = _send(method, path, params=params, json_body=json_body)
+    if resp.status_code == 204 or not resp.text:
+        return None
+    return resp.json()
+
+
+def _pages(path, params=None):
+    """Yield each page's response, following the Link header's rel="next"."""
+    url = path
+    page_params = {"per_page": PER_PAGE, **(params or {})}
+    while url:
+        resp = _send("GET", url, params=page_params)
+        yield resp
+        url = resp.links.get("next", {}).get("url")
+        page_params = None  # the next URL already carries its query string
+
+
+def paginate(path, params=None):
+    items = []
+    for resp in _pages(path, params):
+        data = resp.json()
+        if not isinstance(data, list):
+            raise GitHubError("expected a JSON list from " + path.split("?")[0])
+        items.extend(data)
+    return items
+
+
+# --------------------------------------------------------------------------
+# Read endpoints
+# --------------------------------------------------------------------------
+
+def get_pr(repo, pr):
+    return request("GET", "/repos/{}/pulls/{}".format(repo, pr))
+
+
+def list_pr_files(repo, pr):
+    """Changed files, including each file's `patch` (missing for binary/huge files)."""
+    return paginate("/repos/{}/pulls/{}/files".format(repo, pr))
+
+
+def list_commits(repo, pr):
+    return paginate("/repos/{}/pulls/{}/commits".format(repo, pr))
+
+
+def compare(repo, base, head):
+    """Compare two refs; `commits` and `files` are merged across result pages."""
+    result = None
+    for resp in _pages("/repos/{}/compare/{}...{}".format(repo, base, head)):
+        data = resp.json()
+        if result is None:
+            result = data
+            result["commits"] = list(data.get("commits", []))
+            result["files"] = list(data.get("files", []))
+        else:
+            result["commits"].extend(data.get("commits", []))
+            result["files"].extend(data.get("files", []))
+    return result
+
+
+def list_issue_comments(repo, pr):
+    return paginate("/repos/{}/issues/{}/comments".format(repo, pr))
+
+
+def graphql(query, variables=None):
+    resp = _send("POST", GRAPHQL_URL, json_body={"query": query, "variables": variables or {}})
+    payload = resp.json()
+    if payload.get("errors"):
+        messages = "; ".join(str(err.get("message", "unknown")) for err in payload["errors"])
+        raise GitHubError("GraphQL error: " + messages, body=payload)
+    return payload.get("data", {})
+
+
+# --------------------------------------------------------------------------
+# PR state, stored in one PR comment
+# --------------------------------------------------------------------------
+# Body format:
+#   🔗 Slack 스레드 연결됨
+#   <!-- gh-noti:state {JSON} -->
+#
+# TODO: any commenter could post a comment with this marker. The oldest marked
+# comment wins, but consider also checking the comment author (the Actions bot).
+# TODO: two concurrent runs could both create the comment. The per-PR workflow
+# concurrency group (cancel-in-progress: false) serializes runs, so this is not
+# handled here.
+
+def build_state_body(state):
+    # ">" is escaped so a value containing "-->" can never close the HTML comment early.
+    payload = json.dumps(state, separators=(",", ":"), sort_keys=True).replace(">", "\\u003e")
+    return "{}\n{} {} -->".format(STATE_HEADER, STATE_MARKER, payload)
+
+
+def parse_state_body(body):
+    """Return the state dict in a comment body, or None if absent/corrupt."""
+    match = _STATE_RE.search(body or "")
+    if not match:
+        return None
+    try:
+        state = json.loads(match.group(1))
+    except ValueError:
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def _find_state_comment(repo, pr):
+    """Return (comment_id, state) of the oldest state comment, or (None, {})."""
+    for comment in list_issue_comments(repo, pr):
+        if STATE_MARKER in (comment.get("body") or ""):
+            state = parse_state_body(comment["body"])
+            if state is None:
+                print("[github] state comment has unreadable JSON; treating as empty",
+                      file=sys.stderr)
+                state = {}
+            return comment["id"], state
+    return None, {}
+
+
+def get_state(repo, pr):
+    """Return the stored PR state ({} if there is none)."""
+    return _find_state_comment(repo, pr)[1]
+
+
+def set_state(repo, pr, **kv):
+    """Merge `kv` into the stored state (only the given keys are overwritten).
+
+    Creates the state comment if missing, otherwise PATCHes it. Returns the merged state.
+    """
+    unknown = set(kv) - STATE_KEYS
+    if unknown:
+        raise ValueError("unknown state keys: " + ", ".join(sorted(unknown)))
+    comment_id, state = _find_state_comment(repo, pr)
+    state = {**state, **kv}
+    body = build_state_body(state)
+    if comment_id is None:
+        request("POST", "/repos/{}/issues/{}/comments".format(repo, pr), json_body={"body": body})
+    else:
+        request("PATCH", "/repos/{}/issues/comments/{}".format(repo, comment_id),
+                json_body={"body": body})
+    return state
