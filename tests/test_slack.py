@@ -12,6 +12,11 @@ def ok(ts="1700000000.000100"):
     return FakeResponse(200, {"ok": True, "ts": ts})
 
 
+def test_escape_mrkdwn_neutralizes_slack_markup():
+    assert slack.escape_mrkdwn("<!channel> & <@U1> <http://x|y>") == \
+        "&lt;!channel&gt; &amp; &lt;@U1&gt; &lt;http://x|y&gt;"
+
+
 def test_returns_ts_and_sends_payload(http):
     http.queue(ok("111.222"))
     blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "hi"}}]

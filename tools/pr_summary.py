@@ -15,7 +15,7 @@ from tools.common import github, llm, slack
 from tools.common.diffparse import is_reviewable, truncate_for_llm
 from tools.common.github import GitHubError
 from tools.common.llm import LLMError
-from tools.common.slack import SlackError
+from tools.common.slack import SlackError, escape_mrkdwn
 
 MAX_DIFF_CHARS = 30_000
 MAX_BODY_CHARS = 4_000
@@ -36,11 +36,6 @@ SYSTEM_PROMPT = (
     "why: one sentence on the reason, only if the PR description states it, otherwise an empty string. "
     "review_focus: at most 3 short pointers to the files or areas reviewers should read first."
 )
-
-
-def escape_mrkdwn(text):
-    """Escape the characters Slack treats as markup (prevents @channel and link injection)."""
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def compute_stats(files):

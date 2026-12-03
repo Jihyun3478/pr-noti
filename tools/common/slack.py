@@ -25,6 +25,11 @@ class SlackError(Exception):
         self.error = error
 
 
+def escape_mrkdwn(text):
+    """Escape the characters Slack treats as markup (prevents @channel and link injection)."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _retry_wait(resp):
     try:
         wait = float(resp.headers.get("Retry-After", "1"))

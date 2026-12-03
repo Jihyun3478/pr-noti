@@ -1,10 +1,8 @@
 import json
-from pathlib import Path
 
 import pytest
-import yaml
 
-from tests.conftest import FakeResponse, assert_no_secrets
+from tests.conftest import FakeResponse, assert_no_secrets, load_workflow
 from tools import pr_summary
 from tools.common import github, llm, slack
 from tools.common.github import GitHubError
@@ -303,15 +301,6 @@ def test_state_save_failure_is_reported_and_raised(env, monkeypatch, capsys):
 
 
 # ---- workflow file ------------------------------------------------------
-
-WORKFLOW = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "pr-noti.yml"
-
-
-def load_workflow():
-    wf = yaml.safe_load(WORKFLOW.read_text())
-    wf["on"] = wf.pop(True, wf.get("on"))  # PyYAML reads the bare key `on` as boolean True
-    return wf
-
 
 def test_workflow_triggers_permissions_and_concurrency():
     wf = load_workflow()

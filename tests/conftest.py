@@ -1,9 +1,11 @@
 """Shared test helpers: a fake HTTP layer so no test ever touches the network."""
 
 import json as jsonlib
+from pathlib import Path
 
 import pytest
 import requests
+import yaml
 from requests.structures import CaseInsensitiveDict
 
 GITHUB_SECRET = "ghp_SECRET_github_token_123"
@@ -89,6 +91,15 @@ def http(monkeypatch):
     monkeypatch.setattr(requests, "request", fake.request)
     monkeypatch.setattr(requests, "post", fake.post)
     return fake
+
+
+WORKFLOW_PATH = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "pr-noti.yml"
+
+
+def load_workflow():
+    wf = yaml.safe_load(WORKFLOW_PATH.read_text())
+    wf["on"] = wf.pop(True, wf.get("on"))  # PyYAML reads the bare key `on` as boolean True
+    return wf
 
 
 def assert_no_secrets(*texts):
