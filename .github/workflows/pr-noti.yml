@@ -1,0 +1,46 @@
+name: pr-noti
+
+# One workflow file for every PR event feature; each feature is its own job.
+# Logic lives in tools/*.py - keep this file thin.
+on:
+  pull_request:
+    types: [opened, ready_for_review, synchronize, review_requested]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+# Runs for the same PR are queued, never cancelled mid-run.
+concurrency:
+  group: pr-noti-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  summary:
+    # New (or newly ready) non-draft PR -> post the summary and open the Slack thread.
+    if: >-
+      (github.event.action == 'opened' || github.event.action == 'ready_for_review')
+      && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Post PR summary
+        run: python -m tools.pr_summary --repo "$REPO" --pr "$PR_NUMBER"
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+
+  # Jobs below are added by later tasks, using the same steps as `summary`:
+  #   commits:   action == 'synchronize' && !draft            (tools.pr_commits)
+  #   followup:  action == 'review_requested'                 (tools.review_followup)
+  #   ai-review: action opened/ready_for_review && !draft     (tools.ai_review)
