@@ -21,6 +21,8 @@ PER_PAGE = 100
 
 STATE_HEADER = "🔗 Slack 스레드 연결됨"
 STATE_MARKER = "<!-- gh-noti:state"
+STATE_AUTHOR_ENV = "PR_NOTI_STATE_AUTHOR"
+DEFAULT_STATE_AUTHOR = "github-actions[bot]"
 STATE_KEYS = frozenset({"channel", "thread_ts", "last_sha", "summarized_sha"})
 _STATE_RE = re.compile(r"<!-- gh-noti:state (\{.*?\}) -->", re.DOTALL)
 
@@ -212,8 +214,8 @@ def graphql(query, variables=None):
 #   🔗 Slack 스레드 연결됨
 #   <!-- gh-noti:state {JSON} -->
 #
-# TODO: any commenter could post a comment with this marker. The oldest marked
-# comment wins, but consider also checking the comment author (the Actions bot).
+# Only comments written by github-actions[bot] are read as state (override for local
+# testing with PR_NOTI_STATE_AUTHOR=<your login>; a PAT-created comment has your login).
 # TODO: two concurrent runs could both create the comment. The per-PR workflow
 # concurrency group (cancel-in-progress: false) serializes runs, so this is not
 # handled here.
@@ -236,10 +238,24 @@ def parse_state_body(body):
     return state if isinstance(state, dict) else None
 
 
+def _state_author():
+    """Login whose comments are trusted as state (default: the Actions bot)."""
+    configured = (os.environ.get(STATE_AUTHOR_ENV) or "").strip()
+    return (configured or DEFAULT_STATE_AUTHOR).casefold()
+
+
 def _find_state_comment(repo, pr):
-    """Return (comment_id, state) of the oldest state comment, or (None, {})."""
+    """Return (comment_id, state) of the oldest state comment written by the trusted
+    author, or (None, {}). Marked comments from anyone else are ignored, so a forged
+    comment can neither suppress notifications nor inject state."""
+    trusted = _state_author()
     for comment in list_issue_comments(repo, pr):
         if STATE_MARKER in (comment.get("body") or ""):
+            author = ((comment.get("user") or {}).get("login") or "").casefold()
+            if author != trusted:
+                print("[github] ignoring a state-marked comment from an untrusted author",
+                      file=sys.stderr)
+                continue
             state = parse_state_body(comment["body"])
             if state is None:
                 print("[github] state comment has unreadable JSON; treating as empty",

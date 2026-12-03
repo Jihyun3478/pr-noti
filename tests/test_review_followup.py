@@ -455,7 +455,7 @@ def e2e_handler(http, record, allow_writes):
         if method == "GET" and url.endswith("/pulls/12"):
             return FakeResponse(200, {"number": 12, "head": {"sha": HEAD}})
         if method == "GET" and url.endswith("/issues/12/comments"):
-            return FakeResponse(200, [{"id": 77, "body": state_body}])
+            return FakeResponse(200, [{"id": 77, "body": state_body, "user": {"login": "github-actions[bot]"}}])
         if method == "GET" and url.endswith("/pulls/12/reviews"):
             return FakeResponse(200, [review()])
         if method == "GET" and "/compare/" in url:

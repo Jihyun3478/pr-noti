@@ -266,7 +266,7 @@ def test_cli_end_to_end(http, capsys):
         if method == "GET" and url.endswith("/pulls/12"):
             return FakeResponse(200, make_pr())
         if method == "GET" and url.endswith("/issues/12/comments"):
-            return FakeResponse(200, [{"id": 77, "body": state_body}])
+            return FakeResponse(200, [{"id": 77, "body": state_body, "user": {"login": "github-actions[bot]"}}])
         if method == "GET" and "/compare/" in url:
             assert url.endswith("/compare/{}...{}".format(OLD, NEW))
             return FakeResponse(200, {"status": "ahead", "commits": [make_commit(1)], "files": []})

@@ -151,9 +151,12 @@ def test_graphql_refuses_mutations(http, query):
 
 # ---- PR state -----------------------------------------------------------
 
-def state_comment(comment_id, state, header=github.STATE_HEADER):
+BOT = "github-actions[bot]"
+
+
+def state_comment(comment_id, state, header=github.STATE_HEADER, author=BOT):
     body = "{}\n<!-- gh-noti:state {} -->".format(header, json.dumps(state))
-    return {"id": comment_id, "body": body}
+    return {"id": comment_id, "body": body, "user": {"login": author}}
 
 
 def comments_api(http, comments):
@@ -229,7 +232,7 @@ def test_state_roundtrips_values_that_would_close_the_comment():
 
 
 def test_corrupt_state_comment_is_overwritten_not_duplicated(http):
-    comments_api(http, [{"id": 5, "body": "x\n<!-- gh-noti:state {not json} -->"}])
+    comments_api(http, [{"id": 5, "body": "x\n<!-- gh-noti:state {not json} -->", "user": {"login": BOT}}])
     assert github.get_state(REPO, 7) == {}
     github.set_state(REPO, 7, channel="C1")
     (write,) = writes(http)
@@ -242,6 +245,69 @@ def test_oldest_state_comment_wins(http):
         state_comment(2, {"channel": "second"}),
     ])
     assert github.get_state(REPO, 7) == {"channel": "first"}
+
+
+# ---- state author check (forged comments) -------------------------------
+
+FORGED = {"channel": "CEVIL", "thread_ts": "6.6", "last_sha": "f" * 40}
+
+
+def test_forged_state_comment_is_ignored(http, capsys):
+    comments_api(http, [state_comment(1, FORGED, author="mallory")])
+    assert github.get_state(REPO, 7) == {}
+    assert "untrusted author" in capsys.readouterr().err
+
+
+def test_forged_comment_posted_before_the_real_one_does_not_win(http):
+    comments_api(http, [
+        state_comment(1, FORGED, author="mallory"),
+        state_comment(2, {"channel": "C1", "thread_ts": "1.5"}),
+    ])
+    assert github.get_state(REPO, 7) == {"channel": "C1", "thread_ts": "1.5"}
+
+
+def test_set_state_ignores_forged_comment_and_creates_its_own(http):
+    comments_api(http, [state_comment(1, FORGED, author="mallory")])
+    merged = github.set_state(REPO, 7, channel="C1")
+    assert merged == {"channel": "C1"}  # nothing leaked in from the forged state
+    (write,) = writes(http)
+    assert write["method"] == "POST"  # the forged comment is neither read nor edited
+
+
+def test_set_state_patches_the_trusted_comment_not_the_forged_one(http):
+    comments_api(http, [
+        state_comment(1, FORGED, author="mallory"),
+        state_comment(2, {"channel": "C1"}),
+    ])
+    github.set_state(REPO, 7, last_sha="new")
+    (write,) = writes(http)
+    assert write["method"] == "PATCH" and write["url"].endswith("/issues/comments/2")
+
+
+def test_comment_without_an_author_is_ignored(http):
+    comments_api(http, [{"id": 1, "body": github.build_state_body(FORGED)}])
+    assert github.get_state(REPO, 7) == {}
+
+
+def test_author_match_is_case_insensitive(http):
+    comments_api(http, [state_comment(1, {"channel": "C1"}, author="GitHub-Actions[bot]")])
+    assert github.get_state(REPO, 7) == {"channel": "C1"}
+
+
+def test_trusted_author_can_be_overridden_for_local_testing(http, monkeypatch):
+    monkeypatch.setenv("PR_NOTI_STATE_AUTHOR", "jihyun")
+    comments_api(http, [
+        state_comment(1, FORGED, author=BOT),  # no longer trusted
+        state_comment(2, {"channel": "mine"}, author="jihyun"),
+    ])
+    assert github.get_state(REPO, 7) == {"channel": "mine"}
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_blank_override_falls_back_to_the_default_author(http, monkeypatch, value):
+    monkeypatch.setenv("PR_NOTI_STATE_AUTHOR", value)
+    comments_api(http, [state_comment(1, {"channel": "C1"}, author=BOT)])
+    assert github.get_state(REPO, 7) == {"channel": "C1"}
 
 
 # ---- secrets ------------------------------------------------------------
