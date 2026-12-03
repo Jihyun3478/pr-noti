@@ -40,7 +40,25 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_MODEL: ${{ vars.LLM_MODEL }}
 
+  commits:
+    # New commits pushed to a non-draft PR -> reply in the Slack thread (no LLM).
+    if: github.event.action == 'synchronize' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Post new commits
+        run: python -m tools.pr_commits --repo "$REPO" --pr "$PR_NUMBER"
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
   # Jobs below are added by later tasks, using the same steps as `summary`:
-  #   commits:   action == 'synchronize' && !draft            (tools.pr_commits)
   #   followup:  action == 'review_requested'                 (tools.review_followup)
   #   ai-review: action opened/ready_for_review && !draft     (tools.ai_review)
