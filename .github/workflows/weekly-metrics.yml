@@ -1,0 +1,29 @@
+name: weekly-metrics
+
+# Weekly PR review metrics. Logic lives in tools/weekly_metrics.py; only reads GitHub.
+on:
+  schedule:
+    - cron: "0 0 * * 1"   # Monday 09:00 KST (cron is UTC)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Post weekly metrics
+        run: python -m tools.weekly_metrics --repo "$REPO"
+        env:
+          REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}
