@@ -371,7 +371,8 @@ def test_weekly_workflow_is_a_separate_minimal_file():
     assert wf["permissions"] == {"contents": "read", "pull-requests": "read"}
     steps = wf["jobs"]["report"]["steps"]
     run = next(s for s in steps if "tools.weekly_metrics" in s.get("run", ""))
-    assert "LLM_API_KEY" not in run["env"] and "--base" not in run["run"]
+    assert "LLM_API_KEY" not in run["env"]
+    assert '--base "$TARGET_BASE_BRANCH"' in run["run"] and "TARGET_BASE_BRANCH" in run["env"]
     assert "weekly" not in (root / "pr-noti.yml").read_text()
 
 

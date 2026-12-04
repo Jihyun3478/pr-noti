@@ -13,11 +13,9 @@ workflow run are parallel). These tests pin why that is safe:
   `synchronize` run; `summary` also running on `synchronize` makes that harmless.
 """
 
-import re
-
 import pytest
 
-from tests.conftest import load_workflow
+from tests.conftest import evaluate_condition, load_workflow
 from tools import pr_commits, pr_summary
 from tools.common import github, llm, slack
 
@@ -30,20 +28,13 @@ GOOD_LLM = {"what_changed": "변경", "why": "", "review_focus": []}
 
 # ---- workflow structure -------------------------------------------------
 
-def evaluate(condition, action, draft):
-    """Evaluate a job `if:` made only of action comparisons, !draft, && and ||."""
-    expr = " ".join(condition.split())
-    expr = re.sub(r"github\.event\.action == '(\w+)'",
-                  lambda m: str(action == m.group(1)), expr)
-    expr = expr.replace("!github.event.pull_request.draft", "(not draft)")
-    expr = expr.replace("||", " or ").replace("&&", " and ")
-    assert re.fullmatch(r"(True|False|and|or|not|draft|\(|\)|\s)+", expr), expr  # nothing else
-    return eval(expr, {"__builtins__": {}}, {"draft": draft})
+TARGET = "backend-dev"
 
 
-def jobs_started(action, draft=False):
+def jobs_started(action, draft=False, base=TARGET, target=TARGET):
     jobs = load_workflow()["jobs"]
-    return {name for name, job in jobs.items() if evaluate(job["if"], action, draft)}
+    return {name for name, job in jobs.items()
+            if evaluate_condition(job["if"], action=action, draft=draft, base=base, target=target)}
 
 
 @pytest.mark.parametrize("action,draft,expected", [

@@ -1,6 +1,7 @@
 """Shared test helpers: a fake HTTP layer so no test ever touches the network."""
 
 import json as jsonlib
+import re
 from pathlib import Path
 
 import pytest
@@ -93,13 +94,40 @@ def http(monkeypatch):
     return fake
 
 
-WORKFLOW_PATH = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "pr-noti.yml"
+WORKFLOW_DIR = Path(__file__).resolve().parent.parent / ".github" / "workflows"
+WORKFLOW_PATH = WORKFLOW_DIR / "pr-noti.yml"
 
 
-def load_workflow():
-    wf = yaml.safe_load(WORKFLOW_PATH.read_text())
+def workflow_files():
+    return sorted(WORKFLOW_DIR.glob("*.yml"))
+
+
+def load_workflow(name="pr-noti.yml"):
+    wf = yaml.safe_load((WORKFLOW_DIR / name).read_text())
     wf["on"] = wf.pop(True, wf.get("on"))  # PyYAML reads the bare key `on` as boolean True
     return wf
+
+
+def evaluate_condition(condition, *, action="", draft=False, base="", target="", ref=""):
+    """Evaluate a job `if:` built only from the atoms below, joined with && / || / ( ).
+
+    Anything else in the expression fails the test, so a new kind of condition cannot slip
+    through unchecked. `target` is the value of the repository variable TARGET_BASE_BRANCH.
+    """
+    expr = " ".join(str(condition).split())
+    atoms = [
+        (r"vars\.TARGET_BASE_BRANCH != ''", target != ""),
+        (r"github\.event\.pull_request\.base\.ref == vars\.TARGET_BASE_BRANCH", base == target),
+        (r"github\.ref == format\('refs/heads/\{0\}', vars\.TARGET_BASE_BRANCH\)",
+         ref == "refs/heads/" + target),
+    ]
+    for pattern, value in atoms:
+        expr = re.sub(pattern, str(value), expr)
+    expr = re.sub(r"github\.event\.action == '(\w+)'", lambda m: str(action == m.group(1)), expr)
+    expr = expr.replace("!github.event.pull_request.draft", "(not draft)")
+    expr = expr.replace("||", " or ").replace("&&", " and ")
+    assert re.fullmatch(r"(True|False|and|or|not|draft|\(|\)|\s)+", expr), expr  # nothing else
+    return eval(expr, {"__builtins__": {}}, {"draft": draft})
 
 
 def assert_no_secrets(*texts):

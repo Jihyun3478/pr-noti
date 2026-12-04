@@ -285,8 +285,8 @@ def test_push_workflow_is_a_separate_file_limited_to_one_branch():
     root = Path(__file__).resolve().parent.parent / ".github" / "workflows"
     wf = yaml.safe_load((root / "notify-push.yml").read_text())
     push = (wf.get("on") or wf.get(True))["push"]
-    assert len(push["branches"]) == 1 and "*" not in push["branches"][0]
-    assert "tags" not in push and "pull_request" not in (wf.get("on") or wf.get(True))
+    assert push == {"branches": ["**"]}              # no hard-coded branch; the job's `if` decides
+    assert "pull_request" not in (wf.get("on") or wf.get(True))
     assert wf["permissions"] == {"contents": "read"}
     step = next(s for s in wf["jobs"]["notify"]["steps"] if "tools.notify_push" in s.get("run", ""))
     assert "LLM_API_KEY" not in step["env"]

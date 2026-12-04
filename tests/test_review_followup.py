@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from tests.conftest import FakeResponse, assert_no_secrets, load_workflow
+from tests.conftest import FakeResponse, assert_no_secrets, evaluate_condition, load_workflow
 from tools import review_followup as rf
 from tools.common import github, llm, slack
 from tools.common.github import GitHubError
@@ -528,7 +528,10 @@ def test_is_bot(login, typename, expected):
 def test_followup_job_condition_and_env():
     wf = load_workflow()
     job = wf["jobs"]["followup"]
-    assert " ".join(job["if"].split()) == "github.event.action == 'review_requested'"
+    ok = dict(base="backend-dev", target="backend-dev")
+    assert evaluate_condition(job["if"], action="review_requested", **ok)
+    assert not any(evaluate_condition(job["if"], action=a, **ok)
+                   for a in ("opened", "ready_for_review", "synchronize"))
     assert any("python -m tools.review_followup" in s.get("run", "") for s in job["steps"])
     env = next(s["env"] for s in job["steps"] if "env" in s)
     assert set(env) == {"REPO", "PR_NUMBER", "GITHUB_TOKEN", "SLACK_BOT_TOKEN", "LLM_API_KEY", "LLM_MODEL"}

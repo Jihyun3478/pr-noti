@@ -10,6 +10,9 @@ permissions:
   contents: read
   pull-requests: write
 
+# Every job below only runs for PRs whose base branch equals the repository variable
+# TARGET_BASE_BRANCH; when the variable is empty or unset every job is skipped.
+
 # Runs for the same PR are queued, never cancelled mid-run.
 concurrency:
   group: pr-noti-${{ github.event.pull_request.number }}
@@ -23,7 +26,9 @@ jobs:
     # Once a thread exists tools.pr_summary exits immediately, so extra runs are no-ops.
     # It runs in parallel with `commits`; see tests/test_pr_noti_flow.py for why that is safe.
     if: >-
-      (github.event.action == 'opened' || github.event.action == 'ready_for_review'
+      vars.TARGET_BASE_BRANCH != ''
+      && github.event.pull_request.base.ref == vars.TARGET_BASE_BRANCH
+      && (github.event.action == 'opened' || github.event.action == 'ready_for_review'
       || github.event.action == 'synchronize')
       && !github.event.pull_request.draft
     runs-on: ubuntu-latest
@@ -47,7 +52,11 @@ jobs:
 
   commits:
     # New commits pushed to a non-draft PR -> reply in the Slack thread (no LLM).
-    if: github.event.action == 'synchronize' && !github.event.pull_request.draft
+    if: >-
+      vars.TARGET_BASE_BRANCH != ''
+      && github.event.pull_request.base.ref == vars.TARGET_BASE_BRANCH
+      && github.event.action == 'synchronize'
+      && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -67,7 +76,10 @@ jobs:
   followup:
     # Review re-requested -> reply in the Slack thread with how each review comment was handled.
     # Several reviewers fire several events; the summarized_sha state makes extra runs no-ops.
-    if: github.event.action == 'review_requested'
+    if: >-
+      vars.TARGET_BASE_BRANCH != ''
+      && github.event.pull_request.base.ref == vars.TARGET_BASE_BRANCH
+      && github.event.action == 'review_requested'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -91,7 +103,9 @@ jobs:
     # tools.ai_review skips by itself: skip-ai label, non-member author, already reviewed.
     # Needs pull-requests: write (workflow-level permissions) to create the review.
     if: >-
-      (github.event.action == 'opened' || github.event.action == 'ready_for_review')
+      vars.TARGET_BASE_BRANCH != ''
+      && github.event.pull_request.base.ref == vars.TARGET_BASE_BRANCH
+      && (github.event.action == 'opened' || github.event.action == 'ready_for_review')
       && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:

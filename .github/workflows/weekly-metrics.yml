@@ -12,6 +12,8 @@ permissions:
 
 jobs:
   report:
+    # Skipped while TARGET_BASE_BRANCH is empty or unset; otherwise reports that branch.
+    if: vars.TARGET_BASE_BRANCH != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,9 +23,10 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - name: Post weekly metrics
-        run: python -m tools.weekly_metrics --repo "$REPO"
+        run: python -m tools.weekly_metrics --repo "$REPO" --base "$TARGET_BASE_BRANCH"
         env:
           REPO: ${{ github.repository }}
+          TARGET_BASE_BRANCH: ${{ vars.TARGET_BASE_BRANCH }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}

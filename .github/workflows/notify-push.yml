@@ -1,17 +1,21 @@
 name: notify-push
 
-# Slack notice for pushes (merges included) to the default branch. PR-branch pushes are announced
-# by tools.pr_commits in pr-noti.yml, so they are deliberately not listed here.
+# Slack notice for pushes (merges included) to the branch named by the repository variable
+# TARGET_BASE_BRANCH. `on.push.branches` cannot read variables, so the job-level `if` does the
+# filtering; with the variable empty or unset every run is skipped. PR-branch pushes are
+# announced by tools.pr_commits in pr-noti.yml and never match the condition.
 on:
   push:
-    branches:
-      - main   # TODO: replace with the repository's default branch name
+    branches: ["**"]   # branches only (no tags); which one is decided by the job's `if`
 
 permissions:
   contents: read
 
 jobs:
   notify:
+    if: >-
+      vars.TARGET_BASE_BRANCH != ''
+      && github.ref == format('refs/heads/{0}', vars.TARGET_BASE_BRANCH)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
