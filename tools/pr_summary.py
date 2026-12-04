@@ -287,6 +287,8 @@ def main(argv=None):
     except (GitHubError, SlackError) as exc:
         print("error: {}".format(exc), file=sys.stderr)
         return 1
+    finally:
+        usage.flush(args.repo, args.pr, "pr_summary", dry_run=args.dry_run)
 
 
 if __name__ == "__main__":

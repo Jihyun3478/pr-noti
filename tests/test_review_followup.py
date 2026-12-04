@@ -468,6 +468,9 @@ def e2e_handler(http, record, allow_writes):
         if method == "PATCH" and url.endswith("/issues/comments/77"):
             record["patch"] = call["json"]["body"]
             return FakeResponse(200, {"id": 77})
+        if method == "POST" and url.endswith("/issues/12/comments"):  # the usage comment
+            record["usage"] = call["json"]["body"]
+            return FakeResponse(201, {"id": 78})
         raise AssertionError("unexpected call {} {}".format(method, url))
 
     http.handler = handler
@@ -481,6 +484,7 @@ def test_cli_end_to_end_posts_and_saves(http, capsys):
     assert record["slack"]["thread_ts"] == "1700.0001"
     assert "부분 반영 1" in json.dumps(record["slack"], ensure_ascii=False)
     assert github.parse_state_body(record["patch"]) == {**STATE, "followup_sha": HEAD}
+    assert '"input_tokens":3' in record["usage"] and '"output_tokens":4' in record["usage"]
     out, err = capsys.readouterr()
     assert_no_secrets(out, err)
 
@@ -536,3 +540,11 @@ def test_followup_job_condition_and_env():
     env = next(s["env"] for s in job["steps"] if "env" in s)
     assert set(env) == {"REPO", "PR_NUMBER", "GITHUB_TOKEN", "SLACK_BOT_TOKEN", "LLM_API_KEY", "LLM_MODEL"}
     assert set(wf["jobs"]) >= {"summary", "commits", "followup"}
+
+
+def test_cli_flushes_usage_under_its_own_tool_name(monkeypatch, env):
+    from tools.common import usage
+    flushed = []
+    monkeypatch.setattr(usage, "flush", lambda repo, pr, tool, dry_run=False: flushed.append(tool))
+    rf.main(["--repo", REPO, "--pr", "12", "--dry-run"])
+    assert flushed == ["review_followup"]

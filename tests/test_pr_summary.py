@@ -677,3 +677,13 @@ def test_a_failed_resummary_keeps_the_old_baseline(env):
     env.llm_result = llm.LLMError("boom")
     pr_summary.run(REPO, 12, channel=CHANNEL, resummary_percent=30)
     assert env.state_writes == [] and env.updated == []
+
+
+def test_cli_flushes_usage_even_when_the_run_fails(env, monkeypatch, capsys):
+    monkeypatch.setenv("SLACK_CHANNEL_ID", CHANNEL)
+    flushed = []
+    monkeypatch.setattr(usage, "flush", lambda repo, pr, tool, dry_run=False: flushed.append((repo, pr, tool, dry_run)))
+    assert pr_summary.main(["--repo", REPO, "--pr", "12"]) == 0
+    monkeypatch.setattr(github, "get_pr", lambda r, p: (_ for _ in ()).throw(GitHubError("HTTP 500", status_code=500)))
+    assert pr_summary.main(["--repo", REPO, "--pr", "12", "--dry-run"]) == 1
+    assert flushed == [(REPO, 12, "pr_summary", False), (REPO, 12, "pr_summary", True)]

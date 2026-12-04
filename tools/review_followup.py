@@ -16,7 +16,7 @@ import json
 import re
 import sys
 
-from tools.common import github, llm, slack
+from tools.common import github, llm, slack, usage
 from tools.common.diffparse import parse_patch
 from tools.common.github import GitHubError
 from tools.common.llm import LLMError
@@ -329,17 +329,20 @@ def run(repo, pr_number, dry_run=False):
     head_sha = pr["head"]["sha"]
     if head_sha == state.get("followup_sha"):
         print("[review_followup] head {} already summarized; skipping".format(head_sha[:7]))
+        usage.record_skip("review_followup", "same_head")
         return 0
 
     reviews = github.paginate("/repos/{}/pulls/{}/reviews".format(repo, pr_number))
     last_review = find_last_human_review(reviews)
     if last_review is None:
         print("[review_followup] no earlier human review (first review request); skipping")
+        usage.record_skip("review_followup", "no_earlier_review")
         return 0
 
     threads = fetch_threads(repo, pr_number)
     if not threads:
         print("[review_followup] no human review threads; nothing to summarize")
+        usage.record_skip("review_followup", "no_threads")
         return 0
 
     patches = fetch_changed_patches(repo, last_review["commit_id"], head_sha)
@@ -382,6 +385,8 @@ def main(argv=None):
     except (GitHubError, SlackError) as exc:
         print("error: {}".format(exc), file=sys.stderr)
         return 1
+    finally:
+        usage.flush(args.repo, args.pr, "review_followup", dry_run=args.dry_run)
 
 
 if __name__ == "__main__":

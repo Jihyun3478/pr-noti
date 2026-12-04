@@ -57,6 +57,7 @@ class Env:
                    "author_association": "MEMBER", "head": {"sha": HEAD}}
         self.heads = [HEAD]          # head SHA returned by each get_pr call (the last one repeats)
         self.reviews = []
+        self.usage = {}              # what github.get_usage returns (per-tool usage comments)
         self.files = FILES
         self.comments = [[]]         # review comments returned by each fetch (the last repeats)
         self.llm_result = {"findings": [finding()]}
@@ -97,6 +98,7 @@ def env(monkeypatch):
 
     monkeypatch.setattr(github, "get_pr", get_pr)
     monkeypatch.setattr(github, "list_reviews", lambda r, p: e.reviews)
+    monkeypatch.setattr(github, "get_usage", lambda r, p: e.usage)
     monkeypatch.setattr(github, "list_pr_files", lambda r, p: e.files)
     monkeypatch.setattr(github, "list_review_comments", list_review_comments)
     monkeypatch.setattr(github, "create_review", create_review)
@@ -554,7 +556,12 @@ def e2e_handler(http, record, reviews=None, findings=None, heads=None):
         if method == "POST" and url.endswith("/pulls/12/reviews"):
             record["review"] = call["json"]
             return FakeResponse(200, {"id": 1})
+        if method in ("POST", "PATCH") and "/issues/" in url:  # the usage comment (never in dry-run)
+            record.setdefault("usage_writes", []).append((method, url, call["json"]["body"]))
+            return FakeResponse(201, {"id": 77})
         assert method == "GET", "unexpected write: {} {}".format(method, url)
+        if url.endswith("/issues/12/comments"):
+            return FakeResponse(200, record.get("issue_comments", []))
         if url.endswith("/pulls/12"):
             pr_calls.append(1)
             head = heads[min(len(pr_calls) - 1, len(heads) - 1)]
@@ -599,7 +606,8 @@ def test_cli_dry_run_prints_the_payload_that_a_real_run_would_send(http, capsys)
     record = {}
     e2e_handler(http, record)
     assert ar.main(["--repo", REPO, "--pr", "12", "--dry-run"]) == 0
-    printed = json.loads(capsys.readouterr().out.split("(not sent):\n", 1)[1])
+    printed = json.loads(capsys.readouterr().out.split("(not sent):\n", 1)[1]
+                         .split("[dry-run] would record usage", 1)[0])
 
     real = {}
     http.calls.clear()
@@ -614,7 +622,10 @@ def test_cli_end_to_end_posts_one_review(http, capsys):
     assert ar.main(["--repo", REPO, "--pr", "12"]) == 0
     assert record["review"]["event"] == "COMMENT" and len(record["review"]["comments"]) == 1
     posts = [c for c in http.calls if c["method"] == "POST" and "api.github.com" in c["url"]]
-    assert len(posts) == 1
+    assert [p["url"].rsplit("/", 2)[-2:] for p in posts] == [["12", "reviews"], ["12", "comments"]]
+    (method, url, body), = record["usage_writes"]
+    assert '"calls":1' in body and '"input_tokens":3' in body and '"output_tokens":4' in body
+    assert '"head_sha":"{}"'.format(HEAD) in body  # the analysed head is remembered
     out, err = capsys.readouterr()
     assert_no_secrets(out, err)
 
@@ -727,3 +738,48 @@ def test_a_pr_that_mixes_code_and_docs_is_reviewed(env):
                           "deletions": 0, "patch": "@@ -1 +1,2 @@\n a\n+b"}]
     run()
     assert len(env.llm_calls) == 1 and skipped() == []
+
+
+# ---- usage bookkeeping and the same-head guard --------------------------------
+
+def test_a_head_that_was_already_analysed_is_not_paid_for_again(env):
+    env.usage = {"ai_review": {"head_sha": HEAD}}
+    run()
+    assert nothing_happened(env) and env.llm_calls == []
+    assert skipped() == ["same_head"]
+
+
+def test_force_reanalyses_the_same_head(env):
+    env.usage = {"ai_review": {"head_sha": HEAD}}
+    run(force=True)
+    assert len(env.llm_calls) == 1
+
+
+def test_a_new_head_is_analysed_again(env):
+    env.usage = {"ai_review": {"head_sha": MOVED}}
+    run()
+    assert len(env.llm_calls) == 1
+
+
+def test_the_analysed_head_is_noted_even_when_no_finding_survives(env, http):
+    """No review is left behind, so only the usage comment can stop a repeat run."""
+    env.llm_result = {"findings": []}
+    run()
+    assert usage.flush(REPO, 12, "ai_review", dry_run=True) is not None  # head noted -> would record
+
+
+def test_cli_no_findings_still_records_the_head_and_a_second_run_skips(http):
+    record = {"issue_comments": []}
+    e2e_handler(http, record, findings=[])
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 0
+    (method, url, body), = record["usage_writes"]
+    assert method == "POST" and "review" not in record
+    # the next run sees the stored comment (as the bot would have left it) and stops early
+    record2 = {"issue_comments": [{"id": 77, "body": body, "user": {"login": "github-actions[bot]"}}]}
+    http.calls.clear()
+    e2e_handler(http, record2, findings=[])
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 0
+    assert not any("anthropic" in c["url"] for c in http.calls)
+    (method2, url2, body2), = record2["usage_writes"]
+    assert method2 == "PATCH" and url2.endswith("/issues/comments/77")  # counters, one comment
+    assert '"same_head":1' in body2 and '"calls":1' in body2

@@ -352,6 +352,13 @@ def run(repo, pr_number, dry_run=False, force=False):
         return 0
 
     head_sha = pr["head"]["sha"]  # every line number below refers to this commit
+    # A run that found nothing leaves no review behind, so the analysed head is remembered in
+    # the usage comment: the same head is never paid for twice.
+    if not force and github.get_usage(repo, pr_number).get("ai_review", {}).get("head_sha") == head_sha:
+        print("[ai_review] PR #{}: head {} was already analysed; skipping (use --force)".format(
+            pr_number, head_sha[:7]))
+        usage.record_skip("ai_review", "same_head")
+        return 0
     pr_files = github.list_pr_files(repo, pr_number)
     if docs_or_config_only(pr_files):
         print("[ai_review] PR #{}: only docs/config files changed; skipping".format(pr_number))
@@ -367,8 +374,9 @@ def run(repo, pr_number, dry_run=False, force=False):
     system, user = build_prompt(
         pr, rules, truncate_for_llm(files, MAX_DIFF_CHARS),
         github.list_review_comments(repo, pr_number))
-    findings = validate_findings(
-        llm.call_json(system, user, ["findings"], max_tokens=LLM_MAX_TOKENS), info)
+    raw = llm.call_json(system, user, ["findings"], max_tokens=LLM_MAX_TOKENS)
+    usage.note_head(head_sha)
+    findings = validate_findings(raw, info)
     if not findings:
         print("[ai_review] PR #{}: no valid P1 candidates; no review posted".format(pr_number))
         return 0
@@ -407,6 +415,8 @@ def main(argv=None):
     except (GitHubError, LLMError, OSError) as exc:
         print("error: {}".format(exc), file=sys.stderr)
         return 1
+    finally:
+        usage.flush(args.repo, args.pr, "ai_review", dry_run=args.dry_run)
 
 
 if __name__ == "__main__":
