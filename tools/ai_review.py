@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 
 from tools.common import github, llm
-from tools.common.diffparse import is_reviewable, parse_patch, truncate_for_llm
+from tools.common.diffparse import filter_for_llm, parse_patch, truncate_for_llm
 from tools.common.github import GitHubError
 from tools.common.llm import LLMError
 
@@ -107,9 +107,9 @@ def reviewable_files(files):
     """Reviewable files that have at least one added line, with what validation needs."""
     info = {}
     kept = []
-    for entry in files:
+    for entry in filter_for_llm(files, "ai_review"):
         name = entry.get("filename", "")
-        if not is_reviewable(name) or not entry.get("patch"):
+        if not entry.get("patch"):
             continue
         added = parse_patch(entry["patch"])["added_lines"]
         if not added:

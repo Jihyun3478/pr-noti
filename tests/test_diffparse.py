@@ -1,6 +1,8 @@
 import pytest
 
-from tools.common.diffparse import is_reviewable, parse_patch, truncate_for_llm
+from tools.common.diffparse import (
+    exclusion_reason, filter_for_llm, is_reviewable, parse_patch, truncate_for_llm,
+)
 
 MULTI_HUNK = """\
 @@ -1,4 +1,5 @@
@@ -75,7 +77,8 @@ def test_empty_patch(patch):
     "Cargo.lock", "Gemfile.lock", "static/app.min.js", "css/site.min.css",
     "img/logo.PNG", "a/b/photo.jpeg", "icons/x.svg", "api/user.pb.go", "x_pb2.py",
     "src/Foo.generated.ts", "node_modules/x/index.js", "web/dist/bundle.js",
-    "src/generated/Api.java",
+    "src/generated/Api.java", "web/__snapshots__/App.test.js.snap", "a/b.snap",
+    "libs/app.jar", "docs/spec.pdf", "fonts/x.woff2", "static/app.js.map", "data/cache.sqlite",
 ])
 def test_not_reviewable(path):
     assert is_reviewable(path) is False
@@ -84,6 +87,7 @@ def test_not_reviewable(path):
 @pytest.mark.parametrize("path", [
     "src/main/java/App.java", "tools/common/github.py", "README.md", "Dockerfile",
     ".github/workflows/pr-noti.yml", "src/lockfile_utils.py", "docs/distribution.md",
+    "src/snapshots/Snapshotter.java", "src/main/Map.java",
 ])
 def test_reviewable(path):
     assert is_reviewable(path) is True
@@ -126,3 +130,30 @@ def test_truncate_handles_missing_patch_and_zero_budget():
     out = truncate_for_llm([_file("bin.dat", None)], 1_000)
     assert "(no textual patch)" in out
     assert truncate_for_llm([_file("a.py", "+x")], 0) == ""
+
+
+@pytest.mark.parametrize("path,reason", [
+    ("yarn.lock", "lockfile"), ("a.min.js", "minified"), ("a.js.map", "minified"),
+    ("logo.png", "image"), ("lib.jar", "binary"), ("x.pb.go", "generated"),
+    ("dist/a.js", "generated"), ("__snapshots__/a.snap", "snapshot"), ("src/A.java", None),
+])
+def test_exclusion_reason_names_the_category(path, reason):
+    assert exclusion_reason(path) == reason
+
+
+def test_filter_for_llm_logs_counts_by_category_but_no_paths(capsys):
+    files = [_file(name, "+x") for name in [
+        "src/A.java", "yarn.lock", "package-lock.json", "a.min.js", "logo.png", "lib.jar",
+        "__snapshots__/a.snap", "gen/Api.generated.ts"]]
+    kept = filter_for_llm(files, "t")
+    assert [f["filename"] for f in kept] == ["src/A.java"]
+    err = capsys.readouterr().err
+    assert "[t] excluded 7 of 8 file(s)" in err
+    assert "lockfile=2" in err and "minified=1" in err and "image=1" in err
+    assert "binary=1" in err and "snapshot=1" in err and "generated=1" in err
+    assert "yarn.lock" not in err and "Api.generated" not in err  # counts only
+
+
+def test_filter_for_llm_is_silent_when_nothing_is_excluded(capsys):
+    assert len(filter_for_llm([_file("src/A.java", "+x")], "t")) == 1
+    assert capsys.readouterr().err == ""

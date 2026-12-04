@@ -134,6 +134,11 @@ def test_size_is_computed_by_code_including_unreviewable_files(env):
     assert "파일 2개 · +430 / -105" in message_text(env.posted[0])
 
 
+def test_excluded_file_count_is_logged(env, capsys):
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert "[pr_summary] excluded 1 of 2 file(s) from LLM input (lockfile=1)" in capsys.readouterr().err
+
+
 def test_review_focus_is_capped_at_three(env):
     pr_summary.run(REPO, 12, channel=CHANNEL)
     text = message_text(env.posted[0])

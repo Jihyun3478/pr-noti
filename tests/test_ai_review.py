@@ -663,3 +663,16 @@ def test_ai_review_job_in_the_workflow():
     assert "SLACK_BOT_TOKEN" not in step["env"]
     perms = load_workflow()["permissions"]
     assert perms == {"contents": "read", "pull-requests": "write"}
+
+
+def test_reviewable_files_logs_excluded_count_without_paths(capsys):
+    files = [
+        {"filename": "src/A.java", "status": "modified", "patch": "@@ -1 +1,2 @@\n a\n+b"},
+        {"filename": "yarn.lock", "status": "modified", "patch": "@@ -1 +1,2 @@\n a\n+b"},
+        {"filename": "__snapshots__/a.snap", "status": "added", "patch": "@@ -0,0 +1 @@\n+b"},
+    ]
+    info, kept = ar.reviewable_files(files)
+    assert list(info) == ["src/A.java"] and len(kept) == 1
+    err = capsys.readouterr().err
+    assert "[ai_review] excluded 2 of 3 file(s) from LLM input (lockfile=1, snapshot=1)" in err
+    assert "yarn.lock" not in err

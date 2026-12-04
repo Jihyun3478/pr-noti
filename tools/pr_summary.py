@@ -12,7 +12,7 @@ import os
 import sys
 
 from tools.common import github, llm, slack
-from tools.common.diffparse import is_reviewable, truncate_for_llm
+from tools.common.diffparse import filter_for_llm, truncate_for_llm
 from tools.common.github import GitHubError
 from tools.common.llm import LLMError
 from tools.common.slack import SlackError, escape_mrkdwn
@@ -81,7 +81,7 @@ def validate_summary(data):
 
 def summarize(pr, files):
     """Ask the LLM for a summary. Returns None when there is nothing to summarize or the output is unusable."""
-    reviewable = [f for f in files if is_reviewable(f.get("filename", ""))]
+    reviewable = filter_for_llm(files, "pr_summary")
     if not reviewable and not (pr.get("body") or "").strip():
         return None
     system, user = build_prompt(pr, truncate_for_llm(reviewable, MAX_DIFF_CHARS))

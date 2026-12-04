@@ -1,6 +1,7 @@
 """Helpers for GitHub unified-diff patches: line mapping, file filtering, truncation."""
 
 import re
+import sys
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -26,6 +27,14 @@ _LOCKFILE_NAMES = {
 _IMAGE_EXTENSIONS = (
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tif", ".tiff", ".svg",
 )
+_SOURCEMAP_SUFFIXES = (".map",)
+_BINARY_EXTENSIONS = (
+    ".jar", ".war", ".class", ".zip", ".gz", ".tgz", ".tar", ".7z", ".rar", ".pdf",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3", ".mp4", ".mov", ".avi", ".exe",
+    ".dll", ".so", ".dylib", ".bin", ".dat", ".db", ".sqlite", ".keystore", ".jks",
+)
+_SNAPSHOT_SUFFIXES = (".snap",)
+_SNAPSHOT_DIRS = {"__snapshots__"}
 _GENERATED_SUFFIXES = (".pb.go", "_pb2.py", "_pb2_grpc.py", ".pb.cc", ".pb.h")
 _GENERATED_MARKERS = (".generated.", "_generated.", ".gen.")
 _GENERATED_DIRS = {"node_modules", "dist", "generated", "__generated__"}
@@ -81,25 +90,55 @@ def parse_patch(patch):
     return {"added_lines": added, "hunks": hunks}
 
 
-def is_reviewable(path):
-    """Return False for lockfiles, minified files, images, svg and generated files."""
+def exclusion_reason(path):
+    """Why a file must not be sent to the LLM, or None. One of:
+    lockfile, minified, image, binary, generated, snapshot.
+    """
     lowered = path.lower()
     parts = lowered.split("/")
     name = parts[-1]
 
     if name in _LOCKFILE_NAMES or name.endswith(".lock"):
-        return False
-    if ".min." in name:
-        return False
+        return "lockfile"
+    if ".min." in name or name.endswith(_SOURCEMAP_SUFFIXES):
+        return "minified"
     if name.endswith(_IMAGE_EXTENSIONS):
-        return False
-    if name.endswith(_GENERATED_SUFFIXES):
-        return False
-    if any(marker in name for marker in _GENERATED_MARKERS):
-        return False
+        return "image"
+    if name.endswith(_BINARY_EXTENSIONS):
+        return "binary"
+    if name.endswith(_GENERATED_SUFFIXES) or any(m in name for m in _GENERATED_MARKERS):
+        return "generated"
     if any(part in _GENERATED_DIRS for part in parts[:-1]):
-        return False
-    return True
+        return "generated"
+    if name.endswith(_SNAPSHOT_SUFFIXES) or any(part in _SNAPSHOT_DIRS for part in parts[:-1]):
+        return "snapshot"
+    return None
+
+
+def is_reviewable(path):
+    """Return False for lockfiles, minified, binary, image, snapshot and generated files."""
+    return exclusion_reason(path) is None
+
+
+def filter_for_llm(files, tag="diffparse"):
+    """Split GitHub files-API entries into those the LLM may see and the rest.
+
+    Logs how many files were excluded (and why) to stderr; paths are not logged.
+    Returns the kept entries in their original order.
+    """
+    kept = []
+    excluded = {}
+    for entry in files:
+        reason = exclusion_reason(entry.get("filename", ""))
+        if reason is None:
+            kept.append(entry)
+        else:
+            excluded[reason] = excluded.get(reason, 0) + 1
+    if excluded:
+        detail = ", ".join("{}={}".format(k, excluded[k]) for k in sorted(excluded))
+        print("[{}] excluded {} of {} file(s) from LLM input ({})".format(
+            tag, sum(excluded.values()), len(files), detail), file=sys.stderr)
+    return kept
 
 
 def truncate_for_llm(files, max_chars):
