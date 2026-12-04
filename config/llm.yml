@@ -22,3 +22,12 @@ diff_priority_tiers:
     paths: ["test/*", "tests/*", "*/test/*", "*/tests/*"]
   - name: docs_other
     paths: ["*"]
+
+# ai_review: how much the model may write. The same numbers are told to the model in the
+# prompt and used as the cap on posted comments. (Text longer than the limits is also cut
+# by the safety net in tools/ai_review.py: title 120, reason 800, evidence 400 characters.)
+ai_review:
+  max_findings: 3
+  title_chars: 60
+  reason_chars: 200
+  evidence_chars: 120

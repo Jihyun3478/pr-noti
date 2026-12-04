@@ -79,3 +79,39 @@ def test_invalid_tiers_turn_the_feature_off_with_a_warning(tmp_path, capsys, tex
 def test_missing_file_turns_tiers_off(tmp_path, capsys):
     assert settings.diff_priority_tiers(tmp_path / "nope.yml") == []
     assert "tiers are off" in capsys.readouterr().err
+
+
+# ---- ai_review limits ---------------------------------------------------------
+
+def test_shipped_ai_review_limits():
+    assert settings.ai_review_limits() == {
+        "max_findings": 3, "title_chars": 60, "reason_chars": 200, "evidence_chars": 120}
+
+
+def test_ai_review_limits_are_read_from_the_file(tmp_path):
+    path = write(tmp_path, "ai_review:\n  max_findings: 2\n  title_chars: 40\n"
+                           "  reason_chars: 150\n  evidence_chars: 90\n")
+    assert settings.ai_review_limits(path) == {
+        "max_findings": 2, "title_chars": 40, "reason_chars": 150, "evidence_chars": 90}
+
+
+def test_missing_keys_use_the_defaults_without_a_warning(tmp_path, capsys):
+    got = settings.ai_review_limits(write(tmp_path, "ai_review:\n  max_findings: 1\n"))
+    assert got["max_findings"] == 1 and got["reason_chars"] == 200
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("value", ["0", "-3", "'many'", "true", "1.5", "[1]"])
+def test_bad_limit_values_fall_back_with_a_warning(tmp_path, capsys, value):
+    got = settings.ai_review_limits(write(tmp_path, "ai_review:\n  title_chars: {}\n".format(value)))
+    assert got["title_chars"] == 60
+    assert "ai_review.title_chars must be a positive integer" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text", ["", "ai_review: 3\n", ": : bad ["])
+def test_missing_or_broken_section_gives_the_defaults(tmp_path, text):
+    assert settings.ai_review_limits(write(tmp_path, text)) == settings.DEFAULT_AI_REVIEW_LIMITS
+
+
+def test_missing_file_gives_the_defaults(tmp_path):
+    assert settings.ai_review_limits(tmp_path / "nope.yml") == settings.DEFAULT_AI_REVIEW_LIMITS

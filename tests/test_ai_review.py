@@ -978,3 +978,49 @@ def test_no_outcome_line_when_the_run_is_skipped_before_the_llm(env, capsys):
     env.pr["draft"] = True
     run()
     assert outcome_lines(capsys) == []
+
+
+# ---- character limits told to the model (config/llm.yml) ------------------------------
+
+def system_prompt_of(env):
+    return env.llm_calls[0]["system"]
+
+
+def test_prompt_states_the_character_limits_from_the_config(env):
+    env.llm_result = {"findings": []}
+    run()
+    system = system_prompt_of(env)
+    assert "title: one short sentence naming the problem, at most 60 characters" in system
+    assert "at most 200 characters" in system and "at most 120 characters" in system
+    assert "{title_chars}" not in system and "{reason_chars}" not in system  # all filled in
+
+
+def test_changing_the_config_changes_the_prompt(env, monkeypatch, tmp_path):
+    config = tmp_path / "llm.yml"
+    config.write_text("ai_review:\n  title_chars: 33\n  reason_chars: 77\n  evidence_chars: 55\n",
+                      encoding="utf-8")
+    monkeypatch.setattr(settings, "CONFIG_PATH", config)
+    env.llm_result = {"findings": []}
+    run()
+    system = system_prompt_of(env)
+    assert "at most 33 characters" in system and "at most 77 characters" in system
+    assert "at most 55 characters" in system
+    assert "at most 60 characters" not in system
+
+
+def test_the_prompt_still_has_its_json_example_intact(env):
+    env.llm_result = {"findings": []}
+    run()
+    assert '{"findings": [{"path": string, "line": integer, "title": string, ' in system_prompt_of(env)
+
+
+def test_the_after_the_fact_safety_net_is_unchanged():
+    assert (ar.MAX_TITLE_CHARS, ar.MAX_REASON_CHARS, ar.MAX_EVIDENCE_CHARS) == (120, 800, 400)
+
+
+def test_overlong_text_is_still_cut_by_the_safety_net(env):
+    env.llm_result = {"findings": [finding(title="가" * 500, reason="나" * 5000)]}
+    run()
+    comment = env.created[0]["comments"][0]["body"]
+    assert "가" * 121 not in comment and "나" * 801 not in comment
+    assert "가" * 100 in comment and "나" * 700 in comment      # cut at 120 / 800, not at the prompt's 60 / 200

@@ -57,3 +57,34 @@ def diff_priority_tiers(path=None):
         tiers.append({"name": item["name"], "paths": list(item["paths"]),
                       "exclude": list(item.get("exclude", []))})
     return tiers
+
+
+DEFAULT_AI_REVIEW_LIMITS = {
+    "max_findings": 3, "title_chars": 60, "reason_chars": 200, "evidence_chars": 120,
+}
+
+
+def ai_review_limits(path=None):
+    """Output limits for ai_review: {"max_findings", "title_chars", "reason_chars",
+    "evidence_chars"}, each a positive integer from config/llm.yml (`ai_review:` section).
+
+    A missing key or a bad value falls back to the default for that key, with a warning.
+    """
+    path = Path(path) if path else CONFIG_PATH
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        print("[settings] cannot read {}; using the default ai_review limits".format(path.name),
+              file=sys.stderr)
+        return dict(DEFAULT_AI_REVIEW_LIMITS)
+    section = data.get("ai_review") if isinstance(data, dict) else None
+    section = section if isinstance(section, dict) else {}
+    limits = {}
+    for key, default in DEFAULT_AI_REVIEW_LIMITS.items():
+        value = section.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            print("[settings] ai_review.{} must be a positive integer; using {}".format(key, default),
+                  file=sys.stderr)
+            value = default
+        limits[key] = value
+    return limits
