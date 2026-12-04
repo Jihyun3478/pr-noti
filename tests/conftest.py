@@ -79,6 +79,14 @@ def secrets_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def fresh_llm_usage():
+    from tools.common import llm
+    llm.reset_usage()
+    yield
+    llm.reset_usage()
+
+
+@pytest.fixture(autouse=True)
 def sleeps(monkeypatch):
     """Record sleeps instead of waiting."""
     recorded = []

@@ -346,9 +346,9 @@ def test_malformed_json_through_real_llm_client_is_discarded(env, http, monkeypa
     monkeypatch.setattr(llm, "call_json", REAL_CALL_JSON)  # real client, faked HTTP
     bad = FakeResponse(200, {"content": [{"type": "text", "text": "요약: 잘 모르겠어요"}],
                              "usage": {"input_tokens": 1, "output_tokens": 1}})
-    http.queue(bad, bad)  # first try and the single retry
+    http.queue(bad, bad)
     assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
-    assert len(http.calls) == 2
+    assert len(http.calls) == 1  # unusable output is discarded, not re-asked
     assert len(env.posted) == 1 and len(env.state_writes) == 1
 
 
@@ -503,3 +503,24 @@ def test_summary_job_condition_and_thin_steps():
     assert any("python -m tools.pr_summary" in r for r in runs)
     env = next(s["env"] for s in job["steps"] if "env" in s)
     assert set(env) >= {"GITHUB_TOKEN", "SLACK_BOT_TOKEN", "SLACK_CHANNEL_ID", "LLM_API_KEY", "LLM_MODEL"}
+
+
+def test_summary_length_is_capped(env):
+    env.llm_result = {"what_changed": "가" * 5000, "why": "나" * 5000,
+                      "review_focus": ["다" * 5000] * 9}
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    cleaned = pr_summary.validate_summary(env.llm_result)
+    assert len(cleaned["what_changed"]) == pr_summary.MAX_WHAT_CHARS
+    assert len(cleaned["why"]) == pr_summary.MAX_WHY_CHARS
+    assert len(cleaned["review_focus"]) == pr_summary.MAX_FOCUS_ITEMS
+    assert all(len(item) == pr_summary.MAX_FOCUS_CHARS for item in cleaned["review_focus"])
+    assert "가" * 5000 not in message_text(env.posted[0])
+
+
+def test_llm_is_called_with_the_summary_cap(env, monkeypatch):
+    seen = []
+    orig = llm.call_json
+    monkeypatch.setattr(llm, "call_json",
+                        lambda *a, **k: seen.append(k.get("max_tokens")) or GOOD_LLM)
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert seen == [pr_summary.LLM_MAX_TOKENS]

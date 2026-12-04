@@ -2,7 +2,13 @@
 
 The API key comes from LLM_API_KEY and the model name from LLM_MODEL (never hardcoded).
 The key is never logged or put in errors. Output must be a JSON object; anything
-that fails to parse or lacks the required keys is discarded after one retry.
+that fails to parse or lacks the required keys is discarded (never re-asked: a second
+call would cost the tokens again).
+
+Cost controls: every call must pass max_tokens; only transient HTTP errors (429, 5xx) are
+retried, once; 4xx errors (bad key, no credit, bad request) fail at once. The input and
+output token counts of every response are logged per call and kept in memory (see
+usage_records) so the tools can persist them.
 """
 
 import json
@@ -15,7 +21,7 @@ import requests
 API_URL = "https://api.anthropic.com/v1/messages"
 API_VERSION = "2023-06-01"
 TIMEOUT_SECONDS = 120
-MAX_ATTEMPTS = 2  # first try + one retry
+MAX_ATTEMPTS = 2  # first try + one retry, for transient HTTP errors only
 _FENCE_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*\n?(.*?)\n?```\s*$", re.DOTALL)
 
 
@@ -24,7 +30,26 @@ class LLMError(Exception):
 
 
 class _Retryable(LLMError):
-    """A failure worth one more attempt (transient HTTP error, bad JSON, missing keys)."""
+    """A transient HTTP failure (429 or 5xx) worth one more attempt."""
+
+
+_usage = []
+
+
+def usage_records():
+    """Token usage of every API response received in this process, oldest first.
+
+    Each record is {"model", "input_tokens", "output_tokens", "max_tokens"}.
+    """
+    return [dict(record) for record in _usage]
+
+
+def reset_usage():
+    del _usage[:]
+
+
+def _token_count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
 def _config():
@@ -52,7 +77,8 @@ def _request_text(api_key, model, system, user, max_tokens):
     try:
         resp = requests.post(API_URL, headers=headers, json=body, timeout=TIMEOUT_SECONDS)
     except requests.RequestException as exc:
-        raise _Retryable("request failed: " + type(exc).__name__) from None
+        # A timeout may already have been processed (and billed): do not ask again.
+        raise LLMError("request failed: " + type(exc).__name__) from None
 
     if resp.status_code >= 400:
         message = ""
@@ -69,11 +95,19 @@ def _request_text(api_key, model, system, user, max_tokens):
     try:
         data = resp.json()
     except ValueError:
-        raise _Retryable("LLM API returned a non-JSON response") from None
+        raise LLMError("LLM API returned a non-JSON response") from None
 
-    usage = data.get("usage") or {}
-    print("[llm] model={} input_tokens={} output_tokens={}".format(
-        model, usage.get("input_tokens", "?"), usage.get("output_tokens", "?")), file=sys.stderr)
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    record = {
+        "model": model,
+        "input_tokens": _token_count(usage.get("input_tokens")),
+        "output_tokens": _token_count(usage.get("output_tokens")),
+        "max_tokens": max_tokens,
+    }
+    _usage.append(record)
+    print("[llm] call={} model={} input_tokens={} output_tokens={} max_tokens={}".format(
+        len(_usage), model, record["input_tokens"], record["output_tokens"], max_tokens),
+        file=sys.stderr)
 
     blocks = data.get("content") or []
     return "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
@@ -87,28 +121,32 @@ def _parse_json_object(text):
     try:
         data = json.loads(stripped)
     except ValueError:
-        raise _Retryable("response is not valid JSON") from None
+        raise LLMError("response is not valid JSON") from None
     if not isinstance(data, dict):
-        raise _Retryable("response JSON is not an object")
+        raise LLMError("response JSON is not an object")
     return data
 
 
-def call_json(system, user, required_keys, max_tokens=1024):
+def call_json(system, user, required_keys, max_tokens):
     """Call the model and return its JSON object response as a dict.
 
-    Retries once if the response is not a JSON object containing every key in
-    `required_keys` (or on a transient HTTP error), then raises LLMError.
-    Input/output token counts of every call are written to stderr.
+    `max_tokens` is required: no call may run without an output cap. A transient HTTP
+    error (429, 5xx) is retried once; anything else, including a response that is not a
+    JSON object with every key in `required_keys`, raises LLMError immediately.
+    Input/output token counts of every response are written to stderr and recorded.
     """
+    if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
+        raise LLMError("max_tokens must be a positive integer")
     api_key, model = _config()
     last_error = None
     for _ in range(MAX_ATTEMPTS):
         try:
             data = _parse_json_object(_request_text(api_key, model, system, user, max_tokens))
-            missing = [key for key in required_keys if key not in data]
-            if missing:
-                raise _Retryable("response is missing keys: " + ", ".join(missing))
-            return data
         except _Retryable as exc:
             last_error = exc
+            continue
+        missing = [key for key in required_keys if key not in data]
+        if missing:
+            raise LLMError("response is missing keys: " + ", ".join(missing))
+        return data
     raise LLMError("LLM call failed after {} attempts: {}".format(MAX_ATTEMPTS, last_error))
