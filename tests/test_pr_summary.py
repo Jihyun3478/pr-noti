@@ -47,6 +47,7 @@ class Env:
 
     def __init__(self):
         self.posted = []
+        self.updated = []
         self.state_writes = []
         self.llm_calls = []
         self.pr = make_pr()
@@ -92,7 +93,13 @@ def env(monkeypatch):
     monkeypatch.setattr(github, "list_pr_files", list_pr_files)
     monkeypatch.setattr(github, "set_state", set_state)
     monkeypatch.setattr(llm, "call_json", call_json)
+    def update_message(channel, ts, text, blocks=None, dry_run=False):
+        e.updated.append({"channel": channel, "ts": ts, "text": text, "blocks": blocks,
+                          "dry_run": dry_run})
+        return ts
+
     monkeypatch.setattr(slack, "post_message", post_message)
+    monkeypatch.setattr(slack, "update_message", update_message)
     return e
 
 
@@ -117,13 +124,20 @@ def test_posts_summary_and_saves_state(env):
     assert "장바구니 캐시 전략을 추가했습니다." in text
     assert "조회 성능 개선" in text
 
-    assert env.state_writes == [{"channel": CHANNEL, "thread_ts": "1700.0001", "last_sha": HEAD_SHA}]
+    assert env.state_writes == [{"channel": CHANNEL, "thread_ts": "1700.0001",
+                                 "last_sha": HEAD_SHA, "summarized_sha": HEAD_SHA,
+                                 "summarized_lines": 535}]
 
 
 def test_size_is_computed_by_code_including_unreviewable_files(env):
     pr_summary.run(REPO, 12, channel=CHANNEL)
     # 2 files, +430 -105 - the lockfile counts toward size even though the LLM never sees it.
     assert "파일 2개 · +430 / -105" in message_text(env.posted[0])
+
+
+def test_excluded_file_count_is_logged(env, capsys):
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert "[pr_summary] excluded 1 of 2 file(s) from LLM input (lockfile=1)" in capsys.readouterr().err
 
 
 def test_review_focus_is_capped_at_three(env):
@@ -143,10 +157,12 @@ def test_llm_input_excludes_unreviewable_files(env):
 
 # ---- skip conditions ----------------------------------------------------
 
-def test_existing_thread_prevents_duplicate_post(env):
-    env.state = {"channel": CHANNEL, "thread_ts": "1.5", "last_sha": "old"}
+def test_head_already_summarized_skips_llm_and_slack(env):
+    env.state = {"channel": CHANNEL, "thread_ts": "1.5", "last_sha": "old",
+                 "summarized_sha": HEAD_SHA}
     assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
-    assert env.posted == [] and env.state_writes == [] and env.llm_calls == []
+    assert env.posted == [] and env.updated == []
+    assert env.state_writes == [] and env.llm_calls == []
     assert "list_pr_files" not in env.calls  # exits before doing any work
 
 
@@ -161,6 +177,140 @@ def test_draft_pr_does_nothing(env):
     assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
     assert env.posted == [] and env.state_writes == [] and env.llm_calls == []
     assert env.calls == ["get_pr"]  # not even the state comment is read
+
+
+# ---- existing thread: summarized_sha decides, not the thread ---------------
+
+# Shape of a real chat.update response (ok=true, channel, ts, text, message).
+UPDATE_OK = {"ok": True, "channel": CHANNEL, "ts": "1700.0001", "text": "새 PR #12",
+             "message": {"type": "message", "user": "U0BOT", "ts": "1700.0001", "text": "새 PR #12"}}
+
+
+def thread_state(**extra):
+    return {"channel": CHANNEL, "thread_ts": "1700.0001", "last_sha": "old", **extra}
+
+
+def test_thread_without_summarized_sha_is_summarized_and_root_is_updated(env):
+    """The sandbox bug: fallback root message, then every later run skipped forever."""
+    env.state = thread_state()
+    assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
+
+    assert len(env.llm_calls) == 1
+    assert env.posted == []  # no new root message
+    (upd,) = env.updated
+    assert upd["channel"] == CHANNEL and upd["ts"] == "1700.0001"
+    assert "장바구니 캐시 전략을 추가했습니다." in json.dumps(upd["blocks"], ensure_ascii=False)
+    # thread_ts/channel stay as they were
+    assert env.state_writes == [{"summarized_sha": HEAD_SHA, "summarized_lines": 535}]
+
+
+def test_llm_failure_on_existing_thread_shows_fallback_and_records_nothing(env):
+    env.state = thread_state()
+    env.llm_result = llm.LLMError("LLM call failed after 2 attempts")
+    assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
+
+    assert env.posted == []  # never a new message
+    (upd,) = env.updated
+    assert "요약을 생성하지 못해" in json.dumps(upd["blocks"], ensure_ascii=False)
+    assert "파일 2개 · +430 / -105" in json.dumps(upd["blocks"], ensure_ascii=False)
+    assert env.state_writes == []  # summarized_sha stays unset: the next run retries
+
+
+def test_llm_failure_after_an_earlier_good_summary_keeps_that_summary(env):
+    env.state = thread_state(summarized_sha="older")
+    env.llm_result = llm.LLMError("LLM call failed after 2 attempts")
+    assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
+    assert env.posted == [] and env.updated == [] and env.state_writes == []
+
+
+def test_synchronize_with_new_head_resummarizes_and_updates(env):
+    env.state = thread_state(summarized_sha="older-head", summarized_lines=100)  # 100 -> 535 lines
+    assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
+    assert len(env.llm_calls) == 1 and len(env.updated) == 1 and env.posted == []
+    assert env.state_writes == [{"summarized_sha": HEAD_SHA, "summarized_lines": 535}]
+
+
+def test_channel_falls_back_to_env_when_state_has_none(env):
+    env.state = {"thread_ts": "1700.0001", "last_sha": "old"}
+    pr_summary.run(REPO, 12, channel="C-FROM-ENV")
+    assert env.updated[0]["channel"] == "C-FROM-ENV"
+
+
+def test_state_channel_wins_over_env(env):
+    env.state = thread_state()
+    pr_summary.run(REPO, 12, channel="C-FROM-ENV")
+    assert env.updated[0]["channel"] == CHANNEL
+
+
+def test_update_dry_run_updates_and_saves_nothing(env, capsys):
+    env.state = thread_state()
+    assert pr_summary.run(REPO, 12, dry_run=True, channel=CHANNEL) == 0
+    assert env.updated[0]["dry_run"] is True and env.posted == []
+    assert env.state_writes == []
+    assert "summarized_sha=" + HEAD_SHA in capsys.readouterr().out
+
+
+def test_state_save_failure_after_update_is_reported(env, monkeypatch, capsys):
+    env.state = thread_state()
+
+    def fail(repo, pr, **kv):
+        raise GitHubError("PATCH ... HTTP 500", status_code=500)
+
+    monkeypatch.setattr(github, "set_state", fail)
+    with pytest.raises(GitHubError):
+        pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert "will update it again" in capsys.readouterr().err
+
+
+def real_slack_flow(monkeypatch, http, state, slack_responses):
+    """Real github + slack clients (only HTTP faked); the LLM is stubbed. Returns the writes."""
+    writes = []
+    comment = {"id": 9, "body": github.build_state_body(state),
+               "user": {"login": "github-actions[bot]"}}
+
+    def handler(call):
+        url, method = call["url"], call["method"]
+        if method == "GET" and url.endswith("/pulls/12"):
+            return FakeResponse(200, make_pr())
+        if method == "GET" and url.endswith("/issues/12/comments"):
+            return FakeResponse(200, [comment])
+        if method == "GET" and url.endswith("/pulls/12/files"):
+            return FakeResponse(200, FILES)
+        if method == "PATCH" and url.endswith("/issues/comments/9"):
+            writes.append(call["json"]["body"])
+            return FakeResponse(200, {"id": 9})
+        if url == "https://slack.com/api/chat.update":
+            return slack_responses.pop(0)
+        raise AssertionError("unexpected call {} {}".format(method, url))
+
+    http.handler = handler
+    monkeypatch.setattr(llm, "call_json", lambda *a, **k: GOOD_LLM)
+    return writes
+
+
+def test_chat_update_through_real_client_sends_expected_payload(monkeypatch, http):
+    writes = real_slack_flow(monkeypatch, http, thread_state(), [FakeResponse(200, UPDATE_OK)])
+    assert pr_summary.run(REPO, 12, channel="C-OTHER") == 0
+
+    (call,) = [c for c in http.calls if "slack.com" in c["url"]]
+    assert call["url"] == "https://slack.com/api/chat.update"
+    assert call["json"]["channel"] == CHANNEL and call["json"]["ts"] == "1700.0001"
+    assert call["json"]["blocks"]  # blocks are always sent: chat.update keeps old ones otherwise
+    assert github.parse_state_body(writes[0])["summarized_sha"] == HEAD_SHA
+
+
+def test_chat_update_failure_leaks_no_token_and_records_nothing(monkeypatch, http, capsys):
+    """message_not_found (root deleted): same rule as a failed post - exit 1, state untouched."""
+    monkeypatch.setenv("SLACK_CHANNEL_ID", CHANNEL)
+    writes = real_slack_flow(monkeypatch, http, thread_state(), [
+        FakeResponse(200, {"ok": False, "error": "message_not_found"})])
+    assert pr_summary.main(["--repo", REPO, "--pr", "12"]) == 1
+
+    out, err = capsys.readouterr()
+    assert "message_not_found" in err and "Traceback" not in err
+    assert writes == []  # summarized_sha not recorded
+    assert_no_secrets(out, err)
+    assert not any(c["url"].endswith("chat.postMessage") for c in http.calls)  # no new message
 
 
 # ---- LLM failures -------------------------------------------------------
@@ -181,6 +331,7 @@ def test_wrongly_typed_llm_output_is_discarded(env, bad):
     assert "무엇이 바뀌었나" not in text
     assert "요약을 생성하지 못해" in text
     assert len(env.state_writes) == 1  # thread is still registered
+    assert "summarized_sha" not in env.state_writes[0]  # so the next run retries
 
 
 def test_llm_error_still_sends_code_computed_message(env):
@@ -190,15 +341,16 @@ def test_llm_error_still_sends_code_computed_message(env):
     assert "파일 2개 · +430 / -105" in message_text(posted)
     assert "무엇이 바뀌었나" not in message_text(posted)
     assert len(env.state_writes) == 1
+    assert "summarized_sha" not in env.state_writes[0]
 
 
 def test_malformed_json_through_real_llm_client_is_discarded(env, http, monkeypatch):
     monkeypatch.setattr(llm, "call_json", REAL_CALL_JSON)  # real client, faked HTTP
     bad = FakeResponse(200, {"content": [{"type": "text", "text": "요약: 잘 모르겠어요"}],
                              "usage": {"input_tokens": 1, "output_tokens": 1}})
-    http.queue(bad, bad)  # first try and the single retry
+    http.queue(bad, bad)
     assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
-    assert len(http.calls) == 2
+    assert len(http.calls) == 1  # unusable output is discarded, not re-asked
     assert len(env.posted) == 1 and len(env.state_writes) == 1
 
 
@@ -353,3 +505,236 @@ def test_summary_job_condition_and_thin_steps():
     assert any("python -m tools.pr_summary" in r for r in runs)
     env = next(s["env"] for s in job["steps"] if "env" in s)
     assert set(env) >= {"GITHUB_TOKEN", "SLACK_BOT_TOKEN", "SLACK_CHANNEL_ID", "LLM_API_KEY", "LLM_MODEL"}
+
+
+def test_summary_length_is_capped(env):
+    env.llm_result = {"what_changed": "가" * 5000, "why": "나" * 5000,
+                      "review_focus": ["다" * 5000] * 9}
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    cleaned = pr_summary.validate_summary(env.llm_result)
+    assert len(cleaned["what_changed"]) == pr_summary.MAX_WHAT_CHARS
+    assert len(cleaned["why"]) == pr_summary.MAX_WHY_CHARS
+    assert len(cleaned["review_focus"]) == pr_summary.MAX_FOCUS_ITEMS
+    assert all(len(item) == pr_summary.MAX_FOCUS_CHARS for item in cleaned["review_focus"])
+    assert "가" * 5000 not in message_text(env.posted[0])
+
+
+def test_llm_is_called_with_the_summary_cap(env, monkeypatch):
+    seen = []
+    orig = llm.call_json
+    monkeypatch.setattr(llm, "call_json",
+                        lambda *a, **k: seen.append(k.get("max_tokens")) or GOOD_LLM)
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert seen == [pr_summary.LLM_MAX_TOKENS]
+
+
+# ---- skipped before the LLM (token saving) ---------------------------------
+
+from tools.common import usage  # noqa: E402
+
+DOC_FILES = [
+    {"filename": "README.md", "status": "modified", "additions": 3, "deletions": 1, "patch": "@@ -1 +1 @@\n+x"},
+    {"filename": "config/app.yml", "status": "modified", "additions": 2, "deletions": 0, "patch": "@@ -1 +1 @@\n+y"},
+    {"filename": "package-lock.json", "status": "modified", "additions": 50, "deletions": 5, "patch": "@@ -1 +1 @@\n+z"},
+]
+BOT_USER = {"login": "dependabot[bot]", "type": "Bot", "html_url": "https://github.com/apps/dependabot"}
+
+
+def skipped():
+    return [(r["tool"], r["reason"]) for r in usage.skip_records()]
+
+
+def test_draft_is_recorded_as_a_skip(env):
+    env.pr = make_pr(draft=True)
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == [] and skipped() == [("pr_summary", "draft")]
+
+
+def test_same_head_is_recorded_as_a_skip(env):
+    env.state = thread_state(summarized_sha=HEAD_SHA)
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == [] and skipped() == [("pr_summary", "same_head")]
+
+
+def test_bot_pr_gets_a_size_only_root_message_without_calling_the_llm(env):
+    env.pr = make_pr(user=BOT_USER)
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == []
+    (posted,) = env.posted
+    text = message_text(posted)
+    assert "봇이 만든 PR이라 AI 요약을 생략했습니다." in text and "파일 2개 · +430 / -105" in text
+    assert "요약을 생성하지 못해" not in text  # a deliberate skip is not reported as a failure
+    assert "summarized_sha" not in env.state_writes[0]
+    assert skipped() == [("pr_summary", "bot_author")]
+
+
+def test_bot_detected_by_login_suffix_alone(env):
+    env.pr = make_pr(user={"login": "renovate[bot]"})
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == [] and skipped() == [("pr_summary", "bot_author")]
+
+
+def test_bot_pr_with_an_existing_thread_does_nothing_at_all(env):
+    env.pr = make_pr(user=BOT_USER)
+    env.state = thread_state()
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == [] and env.posted == [] and env.updated == [] and env.state_writes == []
+    assert "list_pr_files" not in env.calls
+
+
+def test_docs_and_config_only_pr_skips_the_llm_even_with_a_lockfile(env):
+    env.files = DOC_FILES
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == []
+    (posted,) = env.posted
+    assert "문서/설정 파일만 변경되어 AI 요약을 생략했습니다." in message_text(posted)
+    assert "파일 3개 · +55 / -6" in message_text(posted)
+    assert skipped() == [("pr_summary", "docs_config_only")]
+
+
+def test_docs_only_pr_with_a_thread_is_left_alone(env):
+    env.files = DOC_FILES
+    env.state = thread_state()
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == [] and env.posted == [] and env.updated == [] and env.state_writes == []
+
+
+def test_pr_with_code_among_docs_is_still_summarized(env):
+    env.files = DOC_FILES + [FILES[0]]
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert len(env.llm_calls) == 1 and skipped() == []
+
+
+# ---- re-summarize only on a big change (config/llm.yml) --------------------
+
+def with_lines(additions, deletions):
+    return make_pr(additions=additions, deletions=deletions)
+
+
+@pytest.mark.parametrize("previous,current,percent,resummarizes", [
+    (100, 129, 30, False),   # +29%
+    (100, 130, 30, True),    # exactly N% counts ("N% or more")
+    (100, 70, 30, True),     # shrinking counts as much as growing
+    (100, 71, 30, False),
+    (100, 100, 30, False),   # same size, different commits
+    (100, 101, 0, True),     # N=0: every new head
+    (0, 5, 30, True),        # an empty baseline cannot divide by zero
+    (0, 0, 30, False),
+])
+def test_resummary_threshold(env, previous, current, percent, resummarizes):
+    env.pr = with_lines(current, 0)
+    env.state = thread_state(summarized_sha="older", summarized_lines=previous)
+    pr_summary.run(REPO, 12, channel=CHANNEL, resummary_percent=percent)
+    assert len(env.llm_calls) == (1 if resummarizes else 0)
+    assert len(env.updated) == (1 if resummarizes else 0)
+    if not resummarizes:
+        assert env.state_writes == [] and "list_pr_files" not in env.calls  # cheap exit
+        assert skipped() == [("pr_summary", "small_change")]
+
+
+def test_small_change_is_logged_with_the_numbers(env, capsys):
+    env.pr = with_lines(110, 0)
+    env.state = thread_state(summarized_sha="older", summarized_lines=100)
+    pr_summary.run(REPO, 12, channel=CHANNEL, resummary_percent=30)
+    assert "moved 10% since the last summary (< 30%)" in capsys.readouterr().out
+
+
+def test_fallback_thread_is_retried_even_for_a_tiny_change(env):
+    """No summarized_sha means the last attempt failed: the threshold does not apply."""
+    env.pr = with_lines(100, 0)
+    env.state = thread_state(summarized_lines=100)
+    pr_summary.run(REPO, 12, channel=CHANNEL, resummary_percent=90)
+    assert len(env.llm_calls) == 1 and len(env.updated) == 1
+
+
+def test_unknown_baseline_resummarizes(env):
+    """A summary stored before summarized_lines existed has nothing to compare with."""
+    env.pr = with_lines(100, 0)
+    env.state = thread_state(summarized_sha="older")
+    pr_summary.run(REPO, 12, channel=CHANNEL, resummary_percent=90)
+    assert len(env.llm_calls) == 1
+
+
+def test_pr_without_line_totals_resummarizes(env):
+    env.state = thread_state(summarized_sha="older", summarized_lines=100)
+    pr_summary.run(REPO, 12, channel=CHANNEL, resummary_percent=90)  # make_pr has no additions
+    assert len(env.llm_calls) == 1
+
+
+def test_threshold_comes_from_the_config_file_by_default(env, monkeypatch):
+    seen = []
+    monkeypatch.setattr(pr_summary.settings, "resummary_change_percent",
+                        lambda: seen.append(1) or 50.0)
+    env.pr = with_lines(140, 0)  # +40%: below the configured 50
+    env.state = thread_state(summarized_sha="older", summarized_lines=100)
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert seen == [1] and env.llm_calls == []
+
+
+def test_a_failed_resummary_keeps_the_old_baseline(env):
+    env.pr = with_lines(300, 0)
+    env.state = thread_state(summarized_sha="older", summarized_lines=100)
+    env.llm_result = llm.LLMError("boom")
+    pr_summary.run(REPO, 12, channel=CHANNEL, resummary_percent=30)
+    assert env.state_writes == [] and env.updated == []
+
+
+def test_cli_flushes_usage_even_when_the_run_fails(env, monkeypatch, capsys):
+    monkeypatch.setenv("SLACK_CHANNEL_ID", CHANNEL)
+    flushed = []
+    monkeypatch.setattr(usage, "flush", lambda repo, pr, tool, dry_run=False: flushed.append((repo, pr, tool, dry_run)))
+    assert pr_summary.main(["--repo", REPO, "--pr", "12"]) == 0
+    monkeypatch.setattr(github, "get_pr", lambda r, p: (_ for _ in ()).throw(GitHubError("HTTP 500", status_code=500)))
+    assert pr_summary.main(["--repo", REPO, "--pr", "12", "--dry-run"]) == 1
+    assert flushed == [(REPO, 12, "pr_summary", False), (REPO, 12, "pr_summary", True)]
+
+
+# ---- pr_summary uses the same prioritised, listed diff as ai_review -----------------
+
+import re  # noqa: E402
+
+from tests.pr1_fixture import pr1_files  # noqa: E402
+
+
+def summary_prompt(env, files):
+    env.files = files
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    return env.llm_calls[0]["user"]
+
+
+def test_pr1_shaped_summary_prompt_puts_tools_before_tests_and_lists_all_files(env):
+    prompt = summary_prompt(env, pr1_files())
+    section = prompt.split("Changed files (diff):\n<<<\n", 1)[1]
+    head = section.split("### ", 1)[0]
+    order = re.findall(r"^### (.+?) \(", section, re.M)
+    assert "tools/common/llm.py" in order
+    source = [n for n in order if n.startswith("tools/")]
+    assert order[:len(source)] == source
+    assert "Changed files (26 total" in head and head.count("\n- ") == 26
+    assert "일부 파일의 diff가 생략됨. 생략된 파일은 근거 없이 판단하지 말 것." in head
+    assert head.count("[생략]") == 26 - len(order)
+
+
+def test_summary_prompt_is_the_same_for_any_file_order(env):
+    forward = summary_prompt(env, pr1_files())
+    env.llm_calls.clear()
+    assert summary_prompt(env, list(reversed(pr1_files()))) == forward
+
+
+def test_summary_prompt_omits_nothing_for_a_small_pr(env):
+    prompt = summary_prompt(env, FILES[:1])
+    assert "Changed files (1 total" in prompt and "- src/CartService.java (+30 -5) [포함]" in prompt
+    assert "[생략]" not in prompt and "diff가 생략됨" not in prompt
+
+
+def test_summary_prompt_mentions_filtered_files_by_count_only(env):
+    prompt = summary_prompt(env, FILES)          # one lockfile among two files
+    assert "1 file(s) such as lockfiles or binaries were filtered out" in prompt
+    assert "package-lock.json" not in prompt
+
+
+def test_summary_log_has_counts_but_no_paths(env, capsys):
+    summary_prompt(env, pr1_files())
+    err = capsys.readouterr().err
+    assert re.search(r"\[pr_summary\] diff budget: included \d+ file\(s\), omitted \d+", err)
+    assert "llm.py" not in err

@@ -16,7 +16,7 @@ import json
 import re
 import sys
 
-from tools.common import github, llm, slack
+from tools.common import github, llm, slack, usage
 from tools.common.diffparse import parse_patch
 from tools.common.github import GitHubError
 from tools.common.llm import LLMError
@@ -327,19 +327,22 @@ def run(repo, pr_number, dry_run=False):
         return 0
 
     head_sha = pr["head"]["sha"]
-    if head_sha == state.get("summarized_sha"):
+    if head_sha == state.get("followup_sha"):
         print("[review_followup] head {} already summarized; skipping".format(head_sha[:7]))
+        usage.record_skip("review_followup", "same_head")
         return 0
 
     reviews = github.paginate("/repos/{}/pulls/{}/reviews".format(repo, pr_number))
     last_review = find_last_human_review(reviews)
     if last_review is None:
         print("[review_followup] no earlier human review (first review request); skipping")
+        usage.record_skip("review_followup", "no_earlier_review")
         return 0
 
     threads = fetch_threads(repo, pr_number)
     if not threads:
         print("[review_followup] no human review threads; nothing to summarize")
+        usage.record_skip("review_followup", "no_threads")
         return 0
 
     patches = fetch_changed_patches(repo, last_review["commit_id"], head_sha)
@@ -357,13 +360,13 @@ def run(repo, pr_number, dry_run=False):
     text, blocks, counts = build_message(entries, head_sha)
     ts = slack.post_message(channel, text, blocks=blocks, thread_ts=thread_ts, dry_run=dry_run)
     if dry_run:
-        print("[dry-run] would save PR state: summarized_sha={}".format(head_sha))
+        print("[dry-run] would save PR state: followup_sha={}".format(head_sha))
         return 0
 
     try:
-        github.set_state(repo, pr_number, summarized_sha=head_sha)
+        github.set_state(repo, pr_number, followup_sha=head_sha)
     except GitHubError:
-        print("[review_followup] Slack reply was posted (ts={}) but saving summarized_sha failed; "
+        print("[review_followup] Slack reply was posted (ts={}) but saving followup_sha failed; "
               "a re-run would post it again".format(ts), file=sys.stderr)
         raise
     print("[review_followup] posted follow-up for PR #{}: {}".format(pr_number, counts))
@@ -382,6 +385,8 @@ def main(argv=None):
     except (GitHubError, SlackError) as exc:
         print("error: {}".format(exc), file=sys.stderr)
         return 1
+    finally:
+        usage.flush(args.repo, args.pr, "review_followup", dry_run=args.dry_run)
 
 
 if __name__ == "__main__":

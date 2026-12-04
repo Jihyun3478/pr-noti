@@ -1,6 +1,9 @@
 import pytest
 
-from tools.common.diffparse import is_reviewable, parse_patch, truncate_for_llm
+from tools.common.diffparse import (
+    docs_or_config_only, exclusion_reason, filter_for_llm, is_docs_or_config, is_reviewable,
+    file_tier, parse_patch, prioritize, render_for_llm, truncate_for_llm,
+)
 
 MULTI_HUNK = """\
 @@ -1,4 +1,5 @@
@@ -75,7 +78,8 @@ def test_empty_patch(patch):
     "Cargo.lock", "Gemfile.lock", "static/app.min.js", "css/site.min.css",
     "img/logo.PNG", "a/b/photo.jpeg", "icons/x.svg", "api/user.pb.go", "x_pb2.py",
     "src/Foo.generated.ts", "node_modules/x/index.js", "web/dist/bundle.js",
-    "src/generated/Api.java",
+    "src/generated/Api.java", "web/__snapshots__/App.test.js.snap", "a/b.snap",
+    "libs/app.jar", "docs/spec.pdf", "fonts/x.woff2", "static/app.js.map", "data/cache.sqlite",
 ])
 def test_not_reviewable(path):
     assert is_reviewable(path) is False
@@ -84,6 +88,7 @@ def test_not_reviewable(path):
 @pytest.mark.parametrize("path", [
     "src/main/java/App.java", "tools/common/github.py", "README.md", "Dockerfile",
     ".github/workflows/pr-noti.yml", "src/lockfile_utils.py", "docs/distribution.md",
+    "src/snapshots/Snapshotter.java", "src/main/Map.java",
 ])
 def test_reviewable(path):
     assert is_reviewable(path) is True
@@ -126,3 +131,202 @@ def test_truncate_handles_missing_patch_and_zero_budget():
     out = truncate_for_llm([_file("bin.dat", None)], 1_000)
     assert "(no textual patch)" in out
     assert truncate_for_llm([_file("a.py", "+x")], 0) == ""
+
+
+@pytest.mark.parametrize("path,reason", [
+    ("yarn.lock", "lockfile"), ("a.min.js", "minified"), ("a.js.map", "minified"),
+    ("logo.png", "image"), ("lib.jar", "binary"), ("x.pb.go", "generated"),
+    ("dist/a.js", "generated"), ("__snapshots__/a.snap", "snapshot"), ("src/A.java", None),
+])
+def test_exclusion_reason_names_the_category(path, reason):
+    assert exclusion_reason(path) == reason
+
+
+def test_filter_for_llm_logs_counts_by_category_but_no_paths(capsys):
+    files = [_file(name, "+x") for name in [
+        "src/A.java", "yarn.lock", "package-lock.json", "a.min.js", "logo.png", "lib.jar",
+        "__snapshots__/a.snap", "gen/Api.generated.ts"]]
+    kept = filter_for_llm(files, "t")
+    assert [f["filename"] for f in kept] == ["src/A.java"]
+    err = capsys.readouterr().err
+    assert "[t] excluded 7 of 8 file(s)" in err
+    assert "lockfile=2" in err and "minified=1" in err and "image=1" in err
+    assert "binary=1" in err and "snapshot=1" in err and "generated=1" in err
+    assert "yarn.lock" not in err and "Api.generated" not in err  # counts only
+
+
+def test_filter_for_llm_is_silent_when_nothing_is_excluded(capsys):
+    assert len(filter_for_llm([_file("src/A.java", "+x")], "t")) == 1
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("path", [
+    "README.md", "docs/guide/setup.txt", "src/main/resources/application.yml",
+    "application.properties", "package.json", ".github/workflows/ci.yml", "LICENSE",
+    "a/b/settings.TOML", ".gitignore", ".env.example",
+])
+def test_docs_and_config_files(path):
+    assert is_docs_or_config(path) is True
+
+
+@pytest.mark.parametrize("path", [
+    "src/App.java", "mapper/OrderMapper.xml", "db/V3__add_column.sql", "Dockerfile",
+    "scripts/deploy.sh", "src/main/resources/schema.sql", "tools/readme_parser.py",
+])
+def test_code_like_files_are_not_docs_or_config(path):
+    assert is_docs_or_config(path) is False
+
+
+def test_docs_or_config_only_rules():
+    mk = lambda *names: [{"filename": n} for n in names]  # noqa: E731
+    assert docs_or_config_only(mk("README.md", "app.yml")) is True
+    assert docs_or_config_only(mk("README.md", "yarn.lock", "logo.png")) is True  # excluded files don't count
+    assert docs_or_config_only(mk("README.md", "src/App.java")) is False
+    assert docs_or_config_only(mk("yarn.lock")) is False  # no docs/config at all
+    assert docs_or_config_only([]) is False
+
+
+# ---- priority tiers, file list and omission notice --------------------------
+
+TIERS = [
+    {"name": "source", "paths": ["tools/*", "src/*"], "exclude": ["src/test/*"]},
+    {"name": "config", "paths": ["config/*", ".github/*"], "exclude": []},
+    {"name": "test", "paths": ["tests/*", "src/test/*"], "exclude": []},
+    {"name": "docs_other", "paths": ["*"], "exclude": []},
+]
+
+
+def sized(name, added=1, deleted=0, patch_chars=50):
+    body = "@@ -1 +1 @@\n+" + "x" * patch_chars
+    return {"filename": name, "status": "modified", "additions": added, "deletions": deleted,
+            "patch": body}
+
+
+@pytest.mark.parametrize("path,tier", [
+    ("tools/common/llm.py", 0), ("src/main/java/A.java", 0), ("src/test/java/ATest.java", 2),
+    ("config/llm.yml", 1), (".github/workflows/x.yml", 1), ("tests/test_a.py", 2),
+    ("README.md", 3), ("CLAUDE.md", 3), ("unknown/thing.bin", 3),
+])
+def test_file_tier_by_path_rules(path, tier):
+    assert file_tier(path, TIERS) == tier
+
+
+def test_file_tier_without_tiers_and_without_a_catch_all():
+    assert file_tier("tools/a.py", []) == 0           # no tiers: everything shares one tier
+    assert file_tier("x.md", TIERS[:2]) == 2          # no match: after the last tier
+
+
+def test_prioritize_orders_by_tier_then_changed_lines_then_path():
+    files = [sized("tests/t1.py", 500), sized("README.md", 900), sized("config/a.yml", 5),
+             sized("tools/small.py", 2), sized("tools/big.py", 30, 10), sized("tools/a_tie.py", 2),
+             sized("tools/b_tie.py", 1, 1)]
+    assert [f["filename"] for f in prioritize(files, TIERS)] == [
+        "tools/big.py", "tools/a_tie.py", "tools/b_tie.py", "tools/small.py",   # 40, then 2/2/2 by path
+        "config/a.yml", "tests/t1.py", "README.md"]
+
+
+def test_prioritize_is_deterministic_for_any_input_order():
+    import random
+    files = [sized("tools/a%d.py" % i, i % 3) for i in range(12)] + [sized("tests/t%d.py" % i, 1) for i in range(5)]
+    expected = [f["filename"] for f in prioritize(files, TIERS)]
+    for seed in range(5):
+        shuffled = files[:]
+        random.Random(seed).shuffle(shuffled)
+        assert [f["filename"] for f in prioritize(shuffled, TIERS)] == expected
+
+
+def test_prioritize_without_tiers_only_uses_size_then_path():
+    files = [sized("b.py", 1), sized("a.py", 1), sized("c.py", 9)]
+    assert [f["filename"] for f in prioritize(files, [])] == ["c.py", "a.py", "b.py"]
+
+
+def test_render_lists_every_file_first_and_marks_status():
+    files = [sized("tools/a.py", 3, 1), sized("tests/t.py", 2, 0)]
+    text, stats = render_for_llm(files, 10_000, TIERS)
+    assert stats == {"included": 2, "omitted": 0, "truncated": 0}
+    head = text.split("### ", 1)[0]
+    assert "Changed files (2 total" in head
+    assert "- tools/a.py (+3 -1) [포함]" in head and "- tests/t.py (+2 -0) [포함]" in head
+    assert text.index("### tools/a.py") < text.index("### tests/t.py")   # diffs follow list order
+    assert "생략" not in text.split("### ", 1)[0].replace("[포함]", "")  # no omission wording
+
+
+def test_render_with_an_ample_budget_omits_nothing():
+    files = [sized("tools/f%d.py" % i, 1, 0, 100) for i in range(20)]
+    text, stats = render_for_llm(files, 40_000, TIERS)
+    assert stats["omitted"] == 0 and stats["included"] == 20
+    assert "diff가 생략됨" not in text and "omitted" not in text.split("### ", 1)[0]
+
+
+def test_render_marks_omitted_and_cut_files_and_adds_the_notice():
+    files = [sized("tools/big.py", 500, 0, 5_000)] + [sized("tests/t%d.py" % i, 1, 0, 600) for i in range(6)]
+    text, stats = render_for_llm(files, 4_000, TIERS)
+    head = text.split("### ", 1)[0]
+    assert stats["omitted"] >= 1 and stats["included"] >= 1
+    assert "- tools/big.py (+500 -0) [일부 잘림]" in head
+    assert head.count("[생략]") == stats["omitted"]
+    assert "일부 파일의 diff가 생략됨. 생략된 파일은 근거 없이 판단하지 말 것." in head
+    assert all("### tests/t%d.py" % i not in text for i in range(6) if "tests/t%d.py (+1 -0) [생략]" % i in head)
+
+
+def test_render_lists_files_without_a_diff_even_when_the_budget_is_tiny():
+    files = [sized("tools/a.py", 1, 0, 5_000), sized("tools/b.py", 1, 0, 5_000)]
+    text, stats = render_for_llm(files, 300, TIERS)
+    assert "tools/a.py" in text and "tools/b.py" in text
+    assert stats["omitted"] >= 1
+
+
+def test_file_list_has_its_own_limit_and_counts_the_rest():
+    files = [sized("tools/f%03d.py" % i, 1, 0, 10) for i in range(250)]
+    text, stats = render_for_llm(files, 40_000, TIERS, list_limit=200)
+    head = text.split("### ", 1)[0]
+    assert head.count("\n- tools/") == 200
+    assert "- ... and 50 more file(s) not listed here" in head
+    assert "Changed files (250 total" in head
+
+
+def test_file_list_does_not_eat_the_diff_budget():
+    files = [sized("tools/f%03d.py" % i, 1, 0, 10) for i in range(200)]
+    with_list, _ = render_for_llm(files, 30_000, TIERS)
+    diffs_only = truncate_for_llm(prioritize(files, TIERS), 30_000)
+    assert with_list.endswith(diffs_only)           # same diffs; the list sits in front of them
+
+
+def test_long_paths_are_clipped_in_the_list_only():
+    long = "tools/" + "d" * 400 + ".py"
+    text, _ = render_for_llm([sized(long)], 10_000, TIERS)
+    head, body = text.split("### ", 1)
+    assert "d" * 400 not in head and "..." in head
+    assert "d" * 400 in body                        # the diff header keeps the real path
+
+
+def test_filtered_out_files_are_mentioned_by_count_only():
+    text, _ = render_for_llm([sized("tools/a.py")], 10_000, TIERS, filtered_out=3)
+    assert "3 file(s) such as lockfiles or binaries were filtered out" in text
+
+
+def test_render_logs_counts_but_no_paths(capsys):
+    files = [sized("tools/secret_name.py", 5, 0, 5_000), sized("tools/mid_name.py", 4, 0, 5_000),
+             sized("tests/other_name.py", 1, 0, 5_000)]
+    render_for_llm(files, 1_500, TIERS, tag="ai_review")
+    err = capsys.readouterr().err
+    assert "[ai_review] diff budget: included 2 file(s), omitted 1" in err
+    assert "secret_name" not in err and "other_name" not in err and "mid_name" not in err
+
+
+def test_render_of_no_files_is_empty():
+    assert render_for_llm([], 10_000, TIERS)[0] == ""
+
+
+def test_truncate_for_llm_keeps_its_old_behaviour_and_order():
+    files = [sized("z.py", 1), sized("a.py", 1)]
+    out = truncate_for_llm(files, 10_000)
+    assert out.index("### z.py") < out.index("### a.py")        # given order, no sorting
+
+
+def test_render_applies_the_priority_order_to_the_list_and_the_diffs():
+    files = [sized("README.md", 99), sized("tests/t.py", 50), sized("tools/a.py", 1)]  # worst first
+    text, _ = render_for_llm(files, 10_000, TIERS)
+    head = text.split("### ", 1)[0]
+    assert head.index("tools/a.py") < head.index("tests/t.py") < head.index("README.md")
+    assert text.index("### tools/a.py") < text.index("### tests/t.py") < text.index("### README.md")

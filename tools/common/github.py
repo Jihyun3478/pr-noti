@@ -23,7 +23,10 @@ STATE_HEADER = "🔗 Slack 스레드 연결됨"
 STATE_MARKER = "<!-- gh-noti:state"
 STATE_AUTHOR_ENV = "PR_NOTI_STATE_AUTHOR"
 DEFAULT_STATE_AUTHOR = "github-actions[bot]"
-STATE_KEYS = frozenset({"channel", "thread_ts", "last_sha", "summarized_sha"})
+STATE_KEYS = frozenset({"channel", "thread_ts", "last_sha", "summarized_sha", "summarized_lines", "followup_sha"})
+USAGE_MARKER = "<!-- gh-noti:usage:"
+USAGE_HEADER = "📊 AI 사용량 기록"
+_USAGE_RE = re.compile(r"<!-- gh-noti:usage:([a-z_]+) (\{.*?\}) -->", re.DOTALL)
 _STATE_RE = re.compile(r"<!-- gh-noti:state (\{.*?\}) -->", re.DOTALL)
 
 
@@ -335,3 +338,91 @@ def set_state(repo, pr, **kv):
         request("PATCH", "/repos/{}/issues/comments/{}".format(repo, comment_id),
                 json_body={"body": body})
     return state
+
+
+# --------------------------------------------------------------------------
+# LLM usage, one PR comment per tool
+# --------------------------------------------------------------------------
+# Body format:
+#   📊 AI 사용량 기록
+#   <!-- gh-noti:usage:TOOL {JSON} -->
+#
+# Counters only (calls, tokens, skips) plus the head SHA the tool last analysed. Each tool
+# owns its own comment, so tools running in parallel never overwrite each other's numbers
+# and the PR state comment is not touched. Read with the same trusted-author rule as state.
+
+def _count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _clean_usage(data):
+    """Coerce a stored usage dict to known keys and safe types (it is read back from a comment)."""
+    reasons = data.get("skip_reasons") if isinstance(data.get("skip_reasons"), dict) else {}
+    clean = {
+        "calls": _count(data.get("calls")),
+        "input_tokens": _count(data.get("input_tokens")),
+        "output_tokens": _count(data.get("output_tokens")),
+        "skipped": _count(data.get("skipped")),
+        "skip_reasons": {str(k)[:40]: _count(v) for k, v in reasons.items()},
+    }
+    if isinstance(data.get("head_sha"), str) and re.fullmatch(r"[0-9a-f]{7,64}", data["head_sha"]):
+        clean["head_sha"] = data["head_sha"]
+    return clean
+
+
+def _usage_comments(repo, pr):
+    """[(comment_id, tool, cleaned data)] for usage comments by the trusted author."""
+    trusted = trusted_author()
+    found = []
+    for comment in list_issue_comments(repo, pr):
+        if USAGE_MARKER not in (comment.get("body") or ""):
+            continue
+        if ((comment.get("user") or {}).get("login") or "").casefold() != trusted:
+            continue
+        match = _USAGE_RE.search(comment["body"])
+        if not match:
+            continue
+        try:
+            data = json.loads(match.group(2))
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            found.append((comment["id"], match.group(1), _clean_usage(data)))
+    return found
+
+
+def get_usage(repo, pr):
+    """Return {tool: usage dict} stored on the PR ({} if none)."""
+    result = {}
+    for _, tool, data in _usage_comments(repo, pr):
+        result.setdefault(tool, data)  # the oldest comment of a tool wins, like state
+    return result
+
+
+def add_usage(repo, pr, tool, calls=0, input_tokens=0, output_tokens=0, skips=None, head_sha=None):
+    """Add to the PR's usage counters of `tool` (creating the comment if needed).
+
+    `skips` maps a skip reason to a count. `head_sha`, if given, replaces the stored one.
+    Returns the merged usage dict.
+    """
+    if not re.fullmatch(r"[a-z_]+", tool):
+        raise ValueError("invalid tool name")
+    existing = next(((cid, data) for cid, name, data in _usage_comments(repo, pr) if name == tool),
+                    (None, _clean_usage({})))
+    comment_id, data = existing
+    data["calls"] += _count(calls)
+    data["input_tokens"] += _count(input_tokens)
+    data["output_tokens"] += _count(output_tokens)
+    for reason, n in (skips or {}).items():
+        data["skipped"] += _count(n)
+        data["skip_reasons"][reason] = data["skip_reasons"].get(reason, 0) + _count(n)
+    if head_sha:
+        data["head_sha"] = head_sha
+    payload = json.dumps(data, separators=(",", ":"), sort_keys=True).replace(">", "\\u003e")
+    body = "{}\n{}{} {} -->".format(USAGE_HEADER, USAGE_MARKER, tool, payload)
+    if comment_id is None:
+        request("POST", "/repos/{}/issues/{}/comments".format(repo, pr), json_body={"body": body})
+    else:
+        request("PATCH", "/repos/{}/issues/comments/{}".format(repo, comment_id),
+                json_body={"body": body})
+    return data

@@ -1,4 +1,4 @@
-"""Slack chat.postMessage wrapper.
+"""Slack chat.postMessage / chat.update wrapper.
 
 The bot token is read from SLACK_BOT_TOKEN at call time and never logged or put in errors.
 """
@@ -11,6 +11,7 @@ import time
 import requests
 
 POST_MESSAGE_URL = "https://slack.com/api/chat.postMessage"
+UPDATE_MESSAGE_URL = "https://slack.com/api/chat.update"
 TIMEOUT_SECONDS = 30
 MAX_RETRIES = 3  # retries after a 429
 MAX_WAIT_SECONDS = 60
@@ -38,21 +39,15 @@ def _retry_wait(resp):
     return min(max(wait, 0.0), MAX_WAIT_SECONDS)
 
 
-def post_message(channel, text, blocks=None, thread_ts=None, dry_run=False):
-    """Post a message and return its `ts`.
+def _send(url, method_name, payload, dry_run):
+    """POST `payload` to a Slack Web API method and return the response `ts`.
 
     On HTTP 429, waits Retry-After seconds and retries (up to MAX_RETRIES).
     On ok=false, raises SlackError carrying Slack's error code.
     With dry_run=True nothing is sent: the payload is printed and "dry-run" is returned.
     """
-    payload = {"channel": channel, "text": text}
-    if blocks:
-        payload["blocks"] = blocks
-    if thread_ts:
-        payload["thread_ts"] = thread_ts
-
     if dry_run:
-        print("[dry-run] chat.postMessage")
+        print("[dry-run] " + method_name)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return DRY_RUN_TS
 
@@ -67,9 +62,7 @@ def post_message(channel, text, blocks=None, thread_ts=None, dry_run=False):
     attempt = 0
     while True:
         try:
-            resp = requests.post(
-                POST_MESSAGE_URL, headers=headers, json=payload, timeout=TIMEOUT_SECONDS
-            )
+            resp = requests.post(url, headers=headers, json=payload, timeout=TIMEOUT_SECONDS)
         except requests.RequestException as exc:
             raise SlackError("request failed: " + type(exc).__name__) from None
         if resp.status_code != 429:
@@ -92,3 +85,23 @@ def post_message(channel, text, blocks=None, thread_ts=None, dry_run=False):
         code = data.get("error", "unknown_error")
         raise SlackError("Slack API error: " + str(code), error=code)
     return data["ts"]
+
+
+def post_message(channel, text, blocks=None, thread_ts=None, dry_run=False):
+    """Post a message and return its `ts` (see _send for retry, error and dry-run behaviour)."""
+    payload = {"channel": channel, "text": text}
+    if blocks:
+        payload["blocks"] = blocks
+    if thread_ts:
+        payload["thread_ts"] = thread_ts
+    return _send(POST_MESSAGE_URL, "chat.postMessage", payload, dry_run)
+
+
+def update_message(channel, ts, text, blocks=None, dry_run=False):
+    """Replace the text and blocks of an existing message (chat.update) and return its `ts`.
+
+    `blocks` is always sent (even empty) because chat.update keeps the old blocks when the
+    field is omitted.
+    """
+    payload = {"channel": channel, "ts": ts, "text": text, "blocks": blocks or []}
+    return _send(UPDATE_MESSAGE_URL, "chat.update", payload, dry_run)

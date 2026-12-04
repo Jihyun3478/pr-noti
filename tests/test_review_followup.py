@@ -130,16 +130,16 @@ def test_skips_without_slack_thread(env):
 
 
 def test_skips_when_head_already_summarized(env):
-    env.state = {**STATE, "summarized_sha": HEAD}
+    env.state = {**STATE, "followup_sha": HEAD}
     assert rf.run(REPO, 12) == 0
     assert untouched(env)
     assert "reviews" not in env.calls and "graphql" not in env.calls
 
 
 def test_new_head_after_summary_runs_again(env):
-    env.state = {**STATE, "summarized_sha": "o" * 40}
+    env.state = {**STATE, "followup_sha": "o" * 40}
     rf.run(REPO, 12)
-    assert env.state_writes == [{"summarized_sha": HEAD}]
+    assert env.state_writes == [{"followup_sha": HEAD}]
 
 
 @pytest.mark.parametrize("reviews", [
@@ -296,7 +296,7 @@ def test_posts_ordered_summary_with_code_counted_totals(env):
     assert "근거 T2" in text and "근거 T3" in text  # evidence for the non-applied groups
     assert "근거 T1" not in text                      # applied ones are kept short
     assert "discussion_r2" in text                    # links to the thread
-    assert env.state_writes == [{"summarized_sha": HEAD}]
+    assert env.state_writes == [{"followup_sha": HEAD}]
 
 
 def test_counts_cover_all_threads_even_when_lists_are_capped(env):
@@ -348,7 +348,7 @@ def test_status_outside_the_three_allowed_values_is_discarded(env, bad_status):
     rf.run(REPO, 12)
     text = all_text(env.posted[0])
     assert "반영 1 · 부분 반영 0 · 미반영 0 · 판정 불가 1" in text
-    assert env.state_writes == [{"summarized_sha": HEAD}]
+    assert env.state_writes == [{"followup_sha": HEAD}]
 
 
 def test_unknown_duplicate_and_missing_results_cannot_change_the_thread_list(env):
@@ -410,7 +410,7 @@ def test_failed_batch_marks_only_its_threads_as_unjudged(env):
 
 # ---- failure ordering and dry-run ---------------------------------------
 
-def test_summarized_sha_not_saved_when_slack_fails(env, monkeypatch):
+def test_followup_sha_not_saved_when_slack_fails(env, monkeypatch):
     def fail(*args, **kwargs):
         raise slack.SlackError("Slack API error: channel_not_found", error="channel_not_found")
 
@@ -434,7 +434,7 @@ def test_dry_run_does_not_post_or_save(env, capsys):
     rf.run(REPO, 12, dry_run=True)
     (posted,) = env.posted
     assert posted["dry_run"] is True and env.state_writes == []
-    assert "would save PR state: summarized_sha=" in capsys.readouterr().out
+    assert "would save PR state: followup_sha=" in capsys.readouterr().out
 
 
 # ---- CLI end to end (real clients, faked HTTP) --------------------------
@@ -468,6 +468,9 @@ def e2e_handler(http, record, allow_writes):
         if method == "PATCH" and url.endswith("/issues/comments/77"):
             record["patch"] = call["json"]["body"]
             return FakeResponse(200, {"id": 77})
+        if method == "POST" and url.endswith("/issues/12/comments"):  # the usage comment
+            record["usage"] = call["json"]["body"]
+            return FakeResponse(201, {"id": 78})
         raise AssertionError("unexpected call {} {}".format(method, url))
 
     http.handler = handler
@@ -480,7 +483,8 @@ def test_cli_end_to_end_posts_and_saves(http, capsys):
     assert "please handle null" in record["llm"] and "+new1" in record["llm"]
     assert record["slack"]["thread_ts"] == "1700.0001"
     assert "부분 반영 1" in json.dumps(record["slack"], ensure_ascii=False)
-    assert github.parse_state_body(record["patch"]) == {**STATE, "summarized_sha": HEAD}
+    assert github.parse_state_body(record["patch"]) == {**STATE, "followup_sha": HEAD}
+    assert '"input_tokens":3' in record["usage"] and '"output_tokens":4' in record["usage"]
     out, err = capsys.readouterr()
     assert_no_secrets(out, err)
 
@@ -536,3 +540,11 @@ def test_followup_job_condition_and_env():
     env = next(s["env"] for s in job["steps"] if "env" in s)
     assert set(env) == {"REPO", "PR_NUMBER", "GITHUB_TOKEN", "SLACK_BOT_TOKEN", "LLM_API_KEY", "LLM_MODEL"}
     assert set(wf["jobs"]) >= {"summary", "commits", "followup"}
+
+
+def test_cli_flushes_usage_under_its_own_tool_name(monkeypatch, env):
+    from tools.common import usage
+    flushed = []
+    monkeypatch.setattr(usage, "flush", lambda repo, pr, tool, dry_run=False: flushed.append(tool))
+    rf.main(["--repo", REPO, "--pr", "12", "--dry-run"])
+    assert flushed == ["review_followup"]

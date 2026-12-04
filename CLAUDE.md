@@ -9,7 +9,7 @@
 - 워크플로 yml은 얇게 유지한다. 로직은 전부 tools/ 안의 Python에 둔다. 이벤트 값은 환경 변수나 인자로 넘긴다.
 - 환경 변수 이름: GITHUB_TOKEN, SLACK_BOT_TOKEN, SLACK_CHANNEL_ID, LLM_API_KEY, LLM_MODEL.
 - TARGET_BASE_BRANCH: 저장소 변수. 알림 대상 base 브랜치(샌드박스 main, 팀 레포 backend-dev). 비어 있으면 모든 워크플로가 건너뛴다.
-  모델 이름은 코드에 하드코딩하지 않고 LLM_MODEL에서 읽는다.
+- 모델 이름은 코드에 하드코딩하지 않고 LLM_MODEL에서 읽는다.
 - 토큰과 키는 로그, 예외 메시지, 슬랙 본문에 절대 출력하지 않는다. .env는 .gitignore에 넣고 .env.example만 커밋한다.
 
 # 역할 분리 원칙 (가장 중요)

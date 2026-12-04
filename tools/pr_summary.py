@@ -1,4 +1,4 @@
-"""Post a PR summary to Slack and remember the thread in the PR state comment.
+"""Post a PR summary to Slack (or refresh it) and remember the thread in the PR state comment.
 
 Usage: python -m tools.pr_summary --repo OWNER/NAME --pr N [--dry-run]
 
@@ -11,8 +11,8 @@ import argparse
 import os
 import sys
 
-from tools.common import github, llm, slack
-from tools.common.diffparse import is_reviewable, truncate_for_llm
+from tools.common import github, llm, settings, slack, usage
+from tools.common.diffparse import docs_or_config_only, filter_for_llm, render_for_llm
 from tools.common.github import GitHubError
 from tools.common.llm import LLMError
 from tools.common.slack import SlackError, escape_mrkdwn
@@ -24,6 +24,12 @@ MAX_WHAT_CHARS = 400
 MAX_WHY_CHARS = 300
 MAX_FOCUS_CHARS = 200
 LLM_MAX_TOKENS = 600
+
+# Shown instead of a summary when the LLM is deliberately not called.
+SKIP_NOTES = {
+    "bot_author": "봇이 만든 PR이라 AI 요약을 생략했습니다.",
+    "docs_config_only": "문서/설정 파일만 변경되어 AI 요약을 생략했습니다.",
+}
 
 SYSTEM_PROMPT = (
     "You summarize a GitHub pull request for its reviewers. "
@@ -81,10 +87,14 @@ def validate_summary(data):
 
 def summarize(pr, files):
     """Ask the LLM for a summary. Returns None when there is nothing to summarize or the output is unusable."""
-    reviewable = [f for f in files if is_reviewable(f.get("filename", ""))]
+    reviewable = filter_for_llm(files, "pr_summary")
     if not reviewable and not (pr.get("body") or "").strip():
+        usage.record_skip("pr_summary", "nothing_to_summarize")
         return None
-    system, user = build_prompt(pr, truncate_for_llm(reviewable, MAX_DIFF_CHARS))
+    diff_text, _ = render_for_llm(
+        reviewable, MAX_DIFF_CHARS, settings.diff_priority_tiers(), "pr_summary",
+        filtered_out=len(files) - len(reviewable))
+    system, user = build_prompt(pr, diff_text)
     try:
         data = llm.call_json(
             system, user, ["what_changed", "why", "review_focus"], max_tokens=LLM_MAX_TOKENS
@@ -98,7 +108,25 @@ def summarize(pr, files):
     return summary
 
 
-def build_message(pr, stats, summary):
+def pr_lines(pr):
+    """Changed lines (additions + deletions) from the PR object, or None if it lacks them."""
+    additions, deletions = pr.get("additions"), pr.get("deletions")
+    if isinstance(additions, int) and isinstance(deletions, int):
+        return additions + deletions
+    return None
+
+
+def change_percent(previous, current):
+    """How far the changed-line count moved since the last summary, in percent.
+
+    None when either count is unknown: without a baseline there is no basis to skip.
+    """
+    if not isinstance(previous, int) or isinstance(previous, bool) or current is None:
+        return None
+    return abs(current - previous) * 100.0 / max(previous, 1)
+
+
+def build_message(pr, stats, summary, skip_reason=None):
     """Return (fallback_text, blocks). All user-facing strings are Korean."""
     number = pr["number"]
     title = escape_mrkdwn(pr.get("title", ""))
@@ -127,42 +155,118 @@ def build_message(pr, stats, summary):
             blocks.append({"type": "section", "text": {
                 "type": "mrkdwn", "text": "*리뷰어가 먼저 볼 곳*\n" + bullets}})
     else:
-        blocks.append({"type": "context", "elements": [
-            {"type": "mrkdwn", "text": "요약을 생성하지 못해 변경 규모만 표시합니다."}]})
+        note = SKIP_NOTES.get(skip_reason, "요약을 생성하지 못해 변경 규모만 표시합니다.")
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": note}]})
 
     fallback = "새 PR #{}: {} ({})".format(number, title, escape_mrkdwn(author))
     return fallback, blocks
 
 
-def run(repo, pr_number, dry_run=False, channel=None):
+def run(repo, pr_number, dry_run=False, channel=None, resummary_percent=None):
+    """Post the summary as a new thread root, or refresh the existing root message.
+
+    Idempotency is keyed on `summarized_sha` (the head the stored summary describes), not on
+    the existence of a thread. A thread whose summary failed (no summarized_sha) is always
+    retried. A thread with a good summary for an older head is re-summarized only when the
+    changed-line count moved by at least `resummary_percent` since that summary (config/llm.yml);
+    the root message is then edited in place with chat.update.
+    """
     pr = github.get_pr(repo, pr_number)
     if pr.get("draft"):
         print("[pr_summary] PR #{} is a draft; nothing to do".format(pr_number))
+        usage.record_skip("pr_summary", "draft")
         return 0
 
+    head_sha = pr["head"]["sha"]
     state = github.get_state(repo, pr_number)
-    if state.get("thread_ts"):
-        print("[pr_summary] PR #{} already has a Slack thread; skipping".format(pr_number))
+    thread_ts = state.get("thread_ts")
+    if thread_ts and state.get("summarized_sha") == head_sha:
+        print("[pr_summary] PR #{} head {} already summarized; skipping".format(
+            pr_number, head_sha[:7]))
+        usage.record_skip("pr_summary", "same_head")
         return 0
+    if thread_ts and state.get("summarized_sha"):
+        percent = settings.resummary_change_percent() if resummary_percent is None \
+            else resummary_percent
+        change = change_percent(state.get("summarized_lines"), pr_lines(pr))
+        if change is not None and change < percent:
+            print("[pr_summary] PR #{}: changed lines moved {:.0f}% since the last summary "
+                  "(< {:g}%); keeping it".format(pr_number, change, percent))
+            usage.record_skip("pr_summary", "small_change")
+            return 0
 
-    files = github.list_pr_files(repo, pr_number)
+    skip = "bot_author" if usage.is_bot_author(pr) else None
+    files = None
+    if not (skip and thread_ts):  # a skipped PR with a thread needs nothing from GitHub
+        files = github.list_pr_files(repo, pr_number)
+        if not skip and docs_or_config_only(files):
+            skip = "docs_config_only"
+    if skip:
+        usage.record_skip("pr_summary", skip)
+        if thread_ts:
+            return 0  # the root message already exists; there is nothing new to say
+        summary = None
+    else:
+        summary = summarize(pr, files)
     stats = compute_stats(files)
-    summary = summarize(pr, files)
-    text, blocks = build_message(pr, stats, summary)
+    text, blocks = build_message(pr, stats, summary, skip)
+
+    if thread_ts:
+        return _refresh_root(repo, pr_number, state, channel, head_sha, summary, text, blocks,
+                             dry_run, stats["additions"] + stats["deletions"])
 
     ts = slack.post_message(channel, text, blocks=blocks, dry_run=dry_run)
+    saved = {"channel": channel, "thread_ts": ts, "last_sha": head_sha}
+    if summary:
+        saved["summarized_sha"] = head_sha  # a fallback message is retried on the next run
+        saved["summarized_lines"] = stats["additions"] + stats["deletions"]
     if dry_run:
-        print("[dry-run] would save PR state: channel={} thread_ts=<new ts> last_sha={}".format(
-            channel, pr["head"]["sha"]))
+        print("[dry-run] would save PR state: channel={} thread_ts=<new ts> last_sha={}{}".format(
+            channel, head_sha,
+            " summarized_sha={} summarized_lines={}".format(head_sha, saved["summarized_lines"])
+            if summary else ""))
         return 0
 
     try:
-        github.set_state(repo, pr_number, channel=channel, thread_ts=ts, last_sha=pr["head"]["sha"])
+        github.set_state(repo, pr_number, **saved)
     except GitHubError:
         print("[pr_summary] Slack message was posted (ts={}) but saving PR state failed; "
               "a re-run would post a duplicate".format(ts), file=sys.stderr)
         raise
     print("[pr_summary] posted summary for PR #{} (thread_ts={})".format(pr_number, ts))
+    return 0
+
+
+def _refresh_root(repo, pr_number, state, channel, head_sha, summary, text, blocks, dry_run,
+                  lines):
+    """Edit the existing root message (never post a new one) and record the summarized head."""
+    channel = state.get("channel") or channel
+    thread_ts = state["thread_ts"]
+
+    if summary is None and state.get("summarized_sha"):
+        # An earlier run stored a real summary for an older head. A fallback would replace
+        # it with less information, so keep it and retry on the next run.
+        print("[pr_summary] PR #{}: no usable summary for head {}; keeping the previous one".format(
+            pr_number, head_sha[:7]), file=sys.stderr)
+        return 0
+
+    slack.update_message(channel, thread_ts, text, blocks=blocks, dry_run=dry_run)
+    if summary is None:
+        print("[pr_summary] PR #{}: showing size only; will retry on the next run".format(
+            pr_number), file=sys.stderr)
+        return 0
+    if dry_run:
+        print("[dry-run] would save PR state: summarized_sha={} summarized_lines={}".format(
+            head_sha, lines))
+        return 0
+
+    try:
+        github.set_state(repo, pr_number, summarized_sha=head_sha, summarized_lines=lines)
+    except GitHubError:
+        print("[pr_summary] Slack message was updated (ts={}) but saving summarized_sha failed; "
+              "a re-run will update it again".format(thread_ts), file=sys.stderr)
+        raise
+    print("[pr_summary] updated summary for PR #{} (thread_ts={})".format(pr_number, thread_ts))
     return 0
 
 
@@ -186,6 +290,8 @@ def main(argv=None):
     except (GitHubError, SlackError) as exc:
         print("error: {}".format(exc), file=sys.stderr)
         return 1
+    finally:
+        usage.flush(args.repo, args.pr, "pr_summary", dry_run=args.dry_run)
 
 
 if __name__ == "__main__":

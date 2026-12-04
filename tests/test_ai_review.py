@@ -57,6 +57,7 @@ class Env:
                    "author_association": "MEMBER", "head": {"sha": HEAD}}
         self.heads = [HEAD]          # head SHA returned by each get_pr call (the last one repeats)
         self.reviews = []
+        self.usage = {}              # what github.get_usage returns (per-tool usage comments)
         self.files = FILES
         self.comments = [[]]         # review comments returned by each fetch (the last repeats)
         self.llm_result = {"findings": [finding()]}
@@ -97,6 +98,7 @@ def env(monkeypatch):
 
     monkeypatch.setattr(github, "get_pr", get_pr)
     monkeypatch.setattr(github, "list_reviews", lambda r, p: e.reviews)
+    monkeypatch.setattr(github, "get_usage", lambda r, p: e.usage)
     monkeypatch.setattr(github, "list_pr_files", lambda r, p: e.files)
     monkeypatch.setattr(github, "list_review_comments", list_review_comments)
     monkeypatch.setattr(github, "create_review", create_review)
@@ -230,12 +232,12 @@ def test_duplicate_locations_keep_the_first_only(env):
     assert [c["body"].split("\n")[0] for c in env.created[0]["comments"]] == ["[AI P1] 첫째"]
 
 
-def test_six_or_more_candidates_post_exactly_five(env):
+def test_six_or_more_candidates_post_exactly_the_configured_three(env):
     env.files = [file("src/Big.java", "@@ -0,0 +1,9 @@\n" + "\n".join("+int v{} = {};".format(i, i) for i in range(1, 10)))]
     env.llm_result = {"findings": [
         finding("src/Big.java", i, "int v{} = {};".format(i, i)) for i in range(1, 9)]}
     run()
-    assert posted_lines(env) == [("src/Big.java", i) for i in range(1, 6)]
+    assert posted_lines(env) == [("src/Big.java", i) for i in range(1, 4)]
 
 
 def test_zero_candidates_post_nothing_and_do_not_recheck_or_write(env):
@@ -438,12 +440,12 @@ def test_comment_that_arrived_during_the_analysis_is_still_respected(env):
     assert env.log.count("comments") == 2
 
 
-def test_exclusion_happens_before_the_five_comment_cap(env):
+def test_exclusion_happens_before_the_comment_cap(env):
     env.files = [file("src/Big.java", "@@ -0,0 +1,9 @@\n" + "\n".join("+int v{} = {};".format(i, i) for i in range(1, 10)))]
     env.llm_result = {"findings": [finding("src/Big.java", i, "int v{} = {};".format(i, i)) for i in range(1, 9)]}
     env.comments = [[existing("src/Big.java", 1), existing("src/Big.java", 2)]]
     run()
-    assert posted_lines(env) == [("src/Big.java", i) for i in range(3, 8)]
+    assert posted_lines(env) == [("src/Big.java", i) for i in range(3, 6)]
 
 
 def test_malformed_existing_comments_are_ignored(env):
@@ -540,7 +542,8 @@ def test_dry_run_never_posts_even_when_a_422_would_have_happened(env):
     assert env.created == [] and len(env.create_errors) == 1  # create_review was never reached
 
 
-def e2e_handler(http, record, reviews=None, findings=None, heads=None):
+def e2e_handler(http, record, reviews=None, findings=None, heads=None, llm_text=None,
+                stop_reason="end_turn"):
     heads = list(heads or [HEAD])
     pr_calls = []
     llm_reply = {"findings": findings if findings is not None else [finding()]}
@@ -549,12 +552,19 @@ def e2e_handler(http, record, reviews=None, findings=None, heads=None):
         url, method = call["url"], call["method"]
         if "anthropic" in url:
             record["llm"] = call["json"]["messages"][0]["content"]
-            return FakeResponse(200, {"content": [{"type": "text", "text": json.dumps(llm_reply, ensure_ascii=False)}],
+            text = llm_text if llm_text is not None else json.dumps(llm_reply, ensure_ascii=False)
+            return FakeResponse(200, {"content": [{"type": "text", "text": text}],
+                                      "stop_reason": stop_reason,
                                       "usage": {"input_tokens": 3, "output_tokens": 4}})
         if method == "POST" and url.endswith("/pulls/12/reviews"):
             record["review"] = call["json"]
             return FakeResponse(200, {"id": 1})
+        if method in ("POST", "PATCH") and "/issues/" in url:  # the usage comment (never in dry-run)
+            record.setdefault("usage_writes", []).append((method, url, call["json"]["body"]))
+            return FakeResponse(201, {"id": 77})
         assert method == "GET", "unexpected write: {} {}".format(method, url)
+        if url.endswith("/issues/12/comments"):
+            return FakeResponse(200, record.get("issue_comments", []))
         if url.endswith("/pulls/12"):
             pr_calls.append(1)
             head = heads[min(len(pr_calls) - 1, len(heads) - 1)]
@@ -599,7 +609,8 @@ def test_cli_dry_run_prints_the_payload_that_a_real_run_would_send(http, capsys)
     record = {}
     e2e_handler(http, record)
     assert ar.main(["--repo", REPO, "--pr", "12", "--dry-run"]) == 0
-    printed = json.loads(capsys.readouterr().out.split("(not sent):\n", 1)[1])
+    printed = json.loads(capsys.readouterr().out.split("(not sent):\n", 1)[1]
+                         .split("[dry-run] would record usage", 1)[0])
 
     real = {}
     http.calls.clear()
@@ -614,7 +625,10 @@ def test_cli_end_to_end_posts_one_review(http, capsys):
     assert ar.main(["--repo", REPO, "--pr", "12"]) == 0
     assert record["review"]["event"] == "COMMENT" and len(record["review"]["comments"]) == 1
     posts = [c for c in http.calls if c["method"] == "POST" and "api.github.com" in c["url"]]
-    assert len(posts) == 1
+    assert [p["url"].rsplit("/", 2)[-2:] for p in posts] == [["12", "reviews"], ["12", "comments"]]
+    (method, url, body), = record["usage_writes"]
+    assert '"calls":1' in body and '"input_tokens":3' in body and '"output_tokens":4' in body
+    assert '"head_sha":"{}"'.format(HEAD) in body  # the analysed head is remembered
     out, err = capsys.readouterr()
     assert_no_secrets(out, err)
 
@@ -663,3 +677,614 @@ def test_ai_review_job_in_the_workflow():
     assert "SLACK_BOT_TOKEN" not in step["env"]
     perms = load_workflow()["permissions"]
     assert perms == {"contents": "read", "pull-requests": "write"}
+
+
+def test_reviewable_files_logs_excluded_count_without_paths(capsys):
+    files = [
+        {"filename": "src/A.java", "status": "modified", "patch": "@@ -1 +1,2 @@\n a\n+b"},
+        {"filename": "yarn.lock", "status": "modified", "patch": "@@ -1 +1,2 @@\n a\n+b"},
+        {"filename": "__snapshots__/a.snap", "status": "added", "patch": "@@ -0,0 +1 @@\n+b"},
+    ]
+    info, kept = ar.reviewable_files(files)
+    assert list(info) == ["src/A.java"] and len(kept) == 1
+    err = capsys.readouterr().err
+    assert "[ai_review] excluded 2 of 3 file(s) from LLM input (lockfile=1, snapshot=1)" in err
+    assert "yarn.lock" not in err
+
+
+# ---- skipped before the LLM (token saving) ---------------------------------
+
+from tools.common import usage  # noqa: E402
+
+
+def skipped():
+    return [r["reason"] for r in usage.skip_records()]
+
+
+def test_bot_authored_pr_is_skipped_even_with_force(env):
+    env.pr["user"] = {"login": "dependabot[bot]", "type": "Bot"}
+    run(force=True)
+    assert nothing_happened(env) and env.log == ["get_pr"]
+    assert skipped() == ["bot_author"]
+
+
+def test_docs_and_config_only_pr_is_skipped_before_the_llm(env):
+    env.files = [
+        {"filename": "README.md", "status": "modified", "additions": 1, "deletions": 0,
+         "patch": "@@ -1 +1,2 @@\n a\n+b"},
+        {"filename": "app.yml", "status": "modified", "additions": 1, "deletions": 0,
+         "patch": "@@ -1 +1,2 @@\n a\n+b"},
+    ]
+    run()
+    assert nothing_happened(env) and env.llm_calls == []
+    assert skipped() == ["docs_config_only"]
+
+
+def test_skip_reasons_are_recorded_for_draft_label_and_member_checks(env):
+    for override in ({"draft": True}, {"labels": [{"name": "skip-ai"}]}, {"author_association": "NONE"}):
+        e = dict(env.pr)
+        env.pr.update(override)
+        run()
+        env.pr.clear()
+        env.pr.update(e)
+    assert skipped() == ["draft", "skip_label", "non_member"]
+
+
+def test_existing_review_is_recorded_as_a_skip(env):
+    env.reviews = [ai_review_body()]
+    run()
+    assert skipped() == ["already_reviewed"]
+
+
+def test_a_pr_that_mixes_code_and_docs_is_reviewed(env):
+    env.files = FILES + [{"filename": "README.md", "status": "modified", "additions": 1,
+                          "deletions": 0, "patch": "@@ -1 +1,2 @@\n a\n+b"}]
+    run()
+    assert len(env.llm_calls) == 1 and skipped() == []
+
+
+# ---- usage bookkeeping and the same-head guard --------------------------------
+
+def test_a_head_that_was_already_analysed_is_not_paid_for_again(env):
+    env.usage = {"ai_review": {"head_sha": HEAD}}
+    run()
+    assert nothing_happened(env) and env.llm_calls == []
+    assert skipped() == ["same_head"]
+
+
+def test_force_reanalyses_the_same_head(env):
+    env.usage = {"ai_review": {"head_sha": HEAD}}
+    run(force=True)
+    assert len(env.llm_calls) == 1
+
+
+def test_a_new_head_is_analysed_again(env):
+    env.usage = {"ai_review": {"head_sha": MOVED}}
+    run()
+    assert len(env.llm_calls) == 1
+
+
+def test_the_analysed_head_is_noted_even_when_no_finding_survives(env, http):
+    """No review is left behind, so only the usage comment can stop a repeat run."""
+    env.llm_result = {"findings": []}
+    run()
+    assert usage.flush(REPO, 12, "ai_review", dry_run=True) is not None  # head noted -> would record
+
+
+def test_cli_no_findings_still_records_the_head_and_a_second_run_skips(http):
+    record = {"issue_comments": []}
+    e2e_handler(http, record, findings=[])
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 0
+    (method, url, body), = record["usage_writes"]
+    assert method == "POST" and "review" not in record
+    # the next run sees the stored comment (as the bot would have left it) and stops early
+    record2 = {"issue_comments": [{"id": 77, "body": body, "user": {"login": "github-actions[bot]"}}]}
+    http.calls.clear()
+    e2e_handler(http, record2, findings=[])
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 0
+    assert not any("anthropic" in c["url"] for c in http.calls)
+    (method2, url2, body2), = record2["usage_writes"]
+    assert method2 == "PATCH" and url2.endswith("/issues/comments/77")  # counters, one comment
+    assert '"same_head":1' in body2 and '"calls":1' in body2
+
+
+# ---- diff budget order on a PR shaped like PR #1 (26 files, alphabetical) -----------
+
+from tests.pr1_fixture import pr1_files  # noqa: E402
+from tools.common import settings  # noqa: E402
+
+
+def diff_order(prompt):
+    return re.findall(r"^### (.+?) \(", prompt, re.M)
+
+
+def prompt_for(env, files=None):
+    env.files = files if files is not None else pr1_files()
+    env.llm_result = {"findings": []}
+    run()
+    return env.llm_calls[0]["user"]
+
+
+def test_source_files_are_included_before_test_files_and_llm_py_is_not_dropped(env):
+    order = diff_order(prompt_for(env))
+    assert "tools/common/llm.py" in order
+    source = [n for n in order if n.startswith("tools/")]
+    assert order[:len(source)] == source                    # every source file comes first
+    assert order[0] == "tools/pr_summary.py"                # the biggest change (+119 -16)
+    if any(n.startswith("tests/") for n in order):          # tests only get what the sources left
+        assert len(source) == sum(1 for f in pr1_files() if f["filename"].startswith("tools/"))
+
+
+def test_the_prompt_starts_with_the_full_file_list_and_marks_omitted_files(env):
+    prompt = prompt_for(env)
+    section = prompt.split("Changed files (diff):\n<<<\n", 1)[1]
+    head = section.split("### ", 1)[0]
+    assert "Changed files (26 total" in head
+    assert head.count("\n- ") == 26                                  # every file, in or out
+    assert "- tools/common/llm.py (+57 -19) [포함]" in head or "- tools/common/llm.py (+57 -19) [일부 잘림]" in head
+    assert "[생략]" in head
+    assert "일부 파일의 diff가 생략됨. 생략된 파일은 근거 없이 판단하지 말 것." in head
+    listed = re.findall(r"^- (\S+) ", head, re.M)
+    assert sorted(listed) == sorted(f["filename"] for f in pr1_files())
+    assert head.count("[생략]") == 26 - len(diff_order(prompt))
+
+
+def test_the_same_pr_always_gives_the_same_prompt(env):
+    forward = prompt_for(env)
+    env.llm_calls.clear()
+    reverse = prompt_for(env, list(reversed(pr1_files())))
+    assert reverse == forward
+
+
+def test_nothing_is_omitted_when_the_budget_is_big_enough(env, monkeypatch):
+    monkeypatch.setattr(ar, "MAX_DIFF_CHARS", 1_000_000)
+    prompt = prompt_for(env)
+    assert len(diff_order(prompt)) == 26
+    assert "[생략]" not in prompt and "diff가 생략됨" not in prompt
+
+
+def test_changing_the_tier_config_changes_the_order(env, monkeypatch, tmp_path):
+    before = diff_order(prompt_for(env))
+    config = tmp_path / "llm.yml"
+    config.write_text("diff_priority_tiers:\n  - name: tests\n    paths: ['tests/*']\n"
+                      "  - name: rest\n    paths: ['*']\n", encoding="utf-8")
+    monkeypatch.setattr(settings, "CONFIG_PATH", config)
+    env.llm_calls.clear()
+    after = diff_order(prompt_for(env))
+    assert before[0].startswith("tools/") and after[0].startswith("tests/")
+    assert before != after
+
+
+def test_the_budget_and_the_per_file_cap_are_unchanged(env):
+    assert ar.MAX_DIFF_CHARS == 40_000
+    prompt = prompt_for(env)
+    section = prompt.split("Changed files (diff):\n<<<\n", 1)[1].rsplit("\n>>>", 1)[0]
+    diffs = "### " + section.split("### ", 1)[1]
+    assert len(diffs) <= 40_000
+    blocks = re.split(r"(?m)^(?=### )", diffs)
+    assert max(len(b) for b in blocks if b) <= 20_000 + 200
+
+
+def test_the_log_has_counts_but_no_paths(env, capsys):
+    prompt_for(env)
+    err = capsys.readouterr().err
+    included = len(diff_order(env.llm_calls[0]["user"]))
+    assert "[ai_review] diff budget: included {} file(s), omitted {}".format(included, 26 - included) in err
+    assert "llm.py" not in err and "pr_summary" not in err
+
+
+# ---- one-line outcome log: candidates / valid / posted / dropped ---------------------
+
+def outcome_lines(capsys):
+    err = capsys.readouterr().err
+    return [l for l in err.splitlines() if "candidates=" in l]
+
+
+def b_finding(line=1):
+    return finding(path="src/B.java", line=line, title="B 문제", reason="B 이유",
+                   evidence="int a = 1;" if line == 1 else "int b = 2;")
+
+
+OUTCOME_RE = (r"^\[ai_review\] PR #12: candidates=(\d+) valid=(\d+) posted=(\d+) "
+              r"\(dropped: invalid=(\d+), already_commented=(\d+), over_cap=(\d+)\)( \[dry-run\])?$")
+
+
+def parsed(line):
+    m = re.match(OUTCOME_RE, line)
+    assert m, line
+    return tuple(int(g) for g in m.groups()[:6]), m.group(7)
+
+
+def test_outcome_line_for_a_normal_post(env, capsys):
+    run()
+    (line,) = outcome_lines(capsys)
+    assert line == ("[ai_review] PR #12: candidates=1 valid=1 posted=1 "
+                    "(dropped: invalid=0, already_commented=0, over_cap=0)")
+
+
+def test_outcome_line_counts_every_kind_of_drop(env, capsys, monkeypatch):
+    set_max_findings(monkeypatch, 1)
+    env.llm_result = {"findings": [
+        finding(),                                   # kept
+        finding(line=999),                           # not an added line      -> invalid
+        finding(line=12, evidence="not in the code"),  # evidence not quoted   -> invalid
+        "garbage",                                   # not even an object     -> invalid
+        b_finding(1),                                # covered by a comment   -> already_commented
+        b_finding(2),                                # valid but over the cap -> over_cap
+    ]}
+    env.comments = [[existing(path="src/B.java", line=1)]]
+    run()
+    (line,) = outcome_lines(capsys)
+    assert parsed(line)[0] == (6, 3, 1, 3, 1, 1)   # 3 invalid, 3 valid -1 commented -1 over cap
+
+
+def test_outcome_counts_add_up(env, capsys, monkeypatch):
+    set_max_findings(monkeypatch, 1)
+    env.llm_result = {"findings": [finding(), finding(line=999), b_finding(1), b_finding(2)]}
+    env.comments = [[existing(path="src/B.java", line=1)]]
+    run()
+    (candidates, valid, posted, invalid, already, over), _ = parsed(outcome_lines(capsys)[0])
+    assert (candidates, invalid) == (4, 1) and valid == candidates - invalid
+    assert posted == valid - already - over == 1
+
+
+def test_outcome_line_when_nothing_valid(env, capsys):
+    env.llm_result = {"findings": [finding(line=999), "x"]}
+    run()
+    (line,) = outcome_lines(capsys)
+    assert parsed(line) == ((2, 0, 0, 2, 0, 0), None)
+
+
+def test_outcome_line_when_the_llm_found_nothing(env, capsys):
+    env.llm_result = {"findings": []}
+    run()
+    assert parsed(outcome_lines(capsys)[0]) == ((0, 0, 0, 0, 0, 0), None)
+
+
+def test_outcome_line_when_every_candidate_was_already_commented(env, capsys):
+    env.comments = [[existing(line=11)]]
+    run()
+    assert parsed(outcome_lines(capsys)[0]) == ((1, 1, 0, 0, 1, 0), None)
+    assert env.created == []
+
+
+def test_outcome_line_when_the_head_moved(env, capsys):
+    env.heads = [HEAD, MOVED]
+    run()
+    assert parsed(outcome_lines(capsys)[0]) == ((1, 1, 0, 0, 0, 0), None)
+    assert env.created == []
+
+
+def test_outcome_line_in_dry_run_shows_what_would_be_posted(env, capsys):
+    run(dry_run=True)
+    assert parsed(outcome_lines(capsys)[0]) == ((1, 1, 1, 0, 0, 0), " [dry-run]")
+    assert env.created == []
+
+
+def test_outcome_line_counts_a_comment_github_rejected(env, capsys):
+    two_findings(env)
+    env.create_errors = [rejected("comments[1] line must be part of the diff")]
+    run()
+    assert parsed(outcome_lines(capsys)[0])[0][:3] == (2, 2, 1)   # 2 valid, only 1 got posted
+
+
+def test_outcome_line_has_counts_only(env, capsys):
+    env.llm_result = {"findings": [finding(title="비밀 제목 SECRET_TITLE", reason="SECRET_REASON",
+                                           evidence=EVIDENCE_A11)]}
+    run()
+    (line,) = outcome_lines(capsys)
+    for leaked in ("src/A.java", "SECRET_TITLE", "SECRET_REASON", "SELECT", "A.java"):
+        assert leaked not in line
+
+
+def test_no_outcome_line_when_the_run_is_skipped_before_the_llm(env, capsys):
+    env.pr["draft"] = True
+    run()
+    assert outcome_lines(capsys) == []
+
+
+# ---- character limits told to the model (config/llm.yml) ------------------------------
+
+def system_prompt_of(env):
+    return env.llm_calls[0]["system"]
+
+
+def test_prompt_states_the_character_limits_from_the_config(env):
+    env.llm_result = {"findings": []}
+    run()
+    system = system_prompt_of(env)
+    assert "title: one short sentence naming the problem, at most 60 characters" in system
+    assert "at most 200 characters" in system and "at most 120 characters" in system
+    assert "{title_chars}" not in system and "{reason_chars}" not in system  # all filled in
+
+
+def test_changing_the_config_changes_the_prompt(env, monkeypatch, tmp_path):
+    config = tmp_path / "llm.yml"
+    config.write_text("ai_review:\n  title_chars: 33\n  reason_chars: 77\n  evidence_chars: 55\n",
+                      encoding="utf-8")
+    monkeypatch.setattr(settings, "CONFIG_PATH", config)
+    env.llm_result = {"findings": []}
+    run()
+    system = system_prompt_of(env)
+    assert "at most 33 characters" in system and "at most 77 characters" in system
+    assert "at most 55 characters" in system
+    assert "at most 60 characters" not in system
+
+
+def test_the_prompt_still_has_its_json_example_intact(env):
+    env.llm_result = {"findings": []}
+    run()
+    assert '{"findings": [{"path": string, "line": integer, "title": string, ' in system_prompt_of(env)
+
+
+def test_the_after_the_fact_safety_net_is_unchanged():
+    assert (ar.MAX_TITLE_CHARS, ar.MAX_REASON_CHARS, ar.MAX_EVIDENCE_CHARS) == (120, 800, 400)
+
+
+def test_overlong_text_is_still_cut_by_the_safety_net(env):
+    env.llm_result = {"findings": [finding(title="가" * 500, reason="나" * 5000)]}
+    run()
+    comment = env.created[0]["comments"][0]["body"]
+    assert "가" * 121 not in comment and "나" * 801 not in comment
+    assert "가" * 100 in comment and "나" * 700 in comment      # cut at 120 / 800, not at the prompt's 60 / 200
+
+
+# ---- the comment cap comes from config/llm.yml ---------------------------------------
+
+def set_max_findings(monkeypatch, n, tmp=None):
+    import tempfile
+    from pathlib import Path
+    path = Path(tempfile.mkdtemp()) / "llm.yml"
+    path.write_text("ai_review:\n  max_findings: {}\n".format(n), encoding="utf-8")
+    monkeypatch.setattr(settings, "CONFIG_PATH", path)
+
+
+def test_the_prompt_asks_for_at_most_the_configured_number(env):
+    env.llm_result = {"findings": []}
+    run()
+    assert "Find at most 3 problems" in env.llm_calls[0]["system"]
+    assert "at most 5 problems" not in env.llm_calls[0]["system"]
+
+
+def test_changing_the_config_changes_both_the_prompt_and_the_cap(env, monkeypatch):
+    set_max_findings(monkeypatch, 2)
+    env.files = [file("src/Big.java", "@@ -0,0 +1,9 @@\n" + "\n".join("+int v{} = {};".format(i, i) for i in range(1, 10)))]
+    env.llm_result = {"findings": [finding("src/Big.java", i, "int v{} = {};".format(i, i)) for i in range(1, 6)]}
+    run()
+    assert "Find at most 2 problems" in env.llm_calls[0]["system"]
+    assert posted_lines(env) == [("src/Big.java", 1), ("src/Big.java", 2)]
+
+
+def test_exactly_the_cap_is_not_over_cap(env, capsys):
+    env.files = [file("src/Big.java", "@@ -0,0 +1,9 @@\n" + "\n".join("+int v{} = {};".format(i, i) for i in range(1, 10)))]
+    env.llm_result = {"findings": [finding("src/Big.java", i, "int v{} = {};".format(i, i)) for i in range(1, 4)]}
+    run()
+    assert parsed(outcome_lines(capsys)[0])[0] == (3, 3, 3, 0, 0, 0)
+
+
+def test_four_valid_candidates_post_three_and_count_one_over_cap(env, capsys):
+    env.files = [file("src/Big.java", "@@ -0,0 +1,9 @@\n" + "\n".join("+int v{} = {};".format(i, i) for i in range(1, 10)))]
+    env.llm_result = {"findings": [finding("src/Big.java", i, "int v{} = {};".format(i, i)) for i in range(1, 5)]}
+    run()
+    assert len(posted_lines(env)) == 3
+    assert parsed(outcome_lines(capsys)[0])[0] == (4, 4, 3, 0, 0, 1)
+
+
+def test_there_is_no_hardcoded_cap_left_in_the_module():
+    assert not hasattr(ar, "MAX_FINDINGS")
+
+
+# ---- output cut at max_tokens: scenarios A-D (through the real llm client) ------------
+
+def two_finding_text():
+    return json.dumps({"findings": [finding(), finding(line=12, evidence="repo.save(order);",
+                                                       title="둘째 문제")]}, ensure_ascii=False)
+
+
+def first_complete_second_cut():
+    first = json.dumps(finding(), ensure_ascii=False)
+    return '{"findings": [' + first + ', {"path": "src/A.java", "line": 12, "title": "둘째", "reas'
+
+
+def cut_run(http, text, capsys, stop_reason="max_tokens", argv_extra=()):
+    record = {}
+    e2e_handler(http, record, llm_text=text, stop_reason=stop_reason)
+    code = ar.main(["--repo", REPO, "--pr", "12"] + list(argv_extra))
+    out, err = capsys.readouterr()
+    return code, record, out, err
+
+
+def test_A_cut_inside_the_first_finding_posts_nothing_and_logs_the_cut(http, capsys):
+    text = two_finding_text()[:60]
+    code, record, out, err = cut_run(http, text, capsys)
+    assert code == 0 and "review" not in record
+    assert "::warning::[ai_review] PR #12: LLM output was cut at max_tokens; 0 complete candidate(s) kept" in out
+    assert "stop_reason=max_tokens" in err
+    assert "candidates=0 valid=0 posted=0" in err
+
+
+def test_B_first_finding_complete_then_cut_posts_the_first_one(http, capsys):
+    code, record, out, err = cut_run(http, first_complete_second_cut(), capsys)
+    assert code == 0
+    (comment,) = record["review"]["comments"]
+    assert comment["line"] == 11 and comment["body"].startswith("[AI P1]")
+    assert "1 complete candidate(s) kept" in out
+    assert "candidates=1 valid=1 posted=1" in err
+
+
+def test_C_fenced_json_cut_follows_the_same_rule(http, capsys):
+    text = "```json\n" + first_complete_second_cut()
+    code, record, out, err = cut_run(http, text, capsys)
+    assert code == 0 and len(record["review"]["comments"]) == 1
+    assert "1 complete candidate(s) kept" in out
+
+
+def test_D_complete_json_at_max_tokens_is_posted_and_the_cut_is_logged(http, capsys):
+    code, record, out, err = cut_run(http, two_finding_text(), capsys)
+    assert code == 0 and len(record["review"]["comments"]) == 2
+    assert "::warning::[ai_review] PR #12: LLM output was cut at max_tokens; 2 complete candidate(s) kept" in out
+
+
+def test_a_salvaged_finding_still_has_to_pass_the_normal_validation(http, capsys):
+    bad = json.dumps(finding(line=999), ensure_ascii=False)             # not an added line
+    text = '{"findings": [' + bad + ', ' + json.dumps(finding(), ensure_ascii=False) + ', {"path": "x'
+    code, record, out, err = cut_run(http, text, capsys)
+    assert [c["line"] for c in record["review"]["comments"]] == [11]
+    assert "candidates=2 valid=1 posted=1 (dropped: invalid=1" in err
+
+
+def test_a_normal_answer_is_unchanged_and_logs_no_cut(http, capsys):
+    code, record, out, err = cut_run(http, two_finding_text(), capsys, stop_reason="end_turn")
+    assert code == 0 and len(record["review"]["comments"]) == 2
+    assert "cut at max_tokens" not in err + out and "::warning::" not in out
+
+
+def test_broken_json_without_a_cut_still_fails_with_exit_1(http, capsys):
+    code, record, out, err = cut_run(http, two_finding_text()[:60], capsys, stop_reason="end_turn")
+    assert code == 1 and "review" not in record
+    assert "not valid JSON" in err and "cut at max_tokens" not in err + out and "::warning::" not in out
+
+
+# ---- salvage_findings itself -----------------------------------------------------------
+
+@pytest.mark.parametrize("text,expected_count", [
+    ('{"findings": [', 0),
+    ('{"findings": [{"a": 1}, {"b": 2}]}', 2),
+    ('{"findings": [{"a": 1}, {"b": 2', 1),
+    ('{"findings": [{"a": 1},\n  {"b": 2},\n  {"c"', 2),
+    ('```json\n{"findings": [{"a": 1}, {"b"', 1),
+    ('{"findings":[{"a":1},{"b":2},', 2),
+    ('{"other": [{"a": 1}]}', 0),
+    ('', 0), ('not json at all', 0),
+    ('{"findings": [{"a": "has ] and } inside"}, {"b": ', 1),
+])
+def test_salvage_returns_only_complete_objects(text, expected_count):
+    assert len(ar.salvage_findings(text)) == expected_count
+
+
+def test_salvage_keeps_order_and_content():
+    items = ar.salvage_findings('{"findings": [{"n": 1}, {"n": 2}, {"n": 3')
+    assert items == [{"n": 1}, {"n": 2}]
+
+
+def test_salvage_stops_at_the_first_malformed_object():
+    assert ar.salvage_findings('{"findings": [{"n": 1}, {oops}, {"n": 3}]}') == [{"n": 1}]
+
+
+def test_non_object_items_are_salvaged_but_dropped_by_validation(http, capsys):
+    code, record, out, err = cut_run(http, '{"findings": [42, "text", ' + json.dumps(finding()) + ', {"p', capsys)
+    assert len(record["review"]["comments"]) == 1
+    assert "candidates=3 valid=1" in err and "invalid=2" in err
+
+
+# ---- a cut is a warning, not a failure ----------------------------------------------
+
+def test_a_cut_answer_exits_zero_with_a_warning_annotation_on_its_own_line(http, capsys):
+    code, record, out, err = cut_run(http, first_complete_second_cut(), capsys)
+    assert code == 0
+    warnings = [l for l in out.splitlines() if l.startswith("::warning::")]
+    assert len(warnings) == 1 and "error" not in out.lower().replace("::warning::", "")
+    assert "::error" not in out + err
+
+
+def test_the_warning_has_counts_only(http, capsys):
+    text = first_complete_second_cut().replace("SQL 문자열 결합", "SECRET_TITLE_TEXT")
+    code, record, out, err = cut_run(http, text, capsys)
+    (warning,) = [l for l in out.splitlines() if l.startswith("::warning::")]
+    for leaked in ("src/A.java", "SECRET_TITLE_TEXT", "SELECT", "repo.save"):
+        assert leaked not in warning
+    assert_no_secrets(out, err)
+
+
+def test_a_cut_answer_in_dry_run_warns_and_writes_nothing(http, capsys):
+    record = {}
+    e2e_handler(http, record, llm_text=first_complete_second_cut(), stop_reason="max_tokens")
+    assert ar.main(["--repo", REPO, "--pr", "12", "--dry-run"]) == 0
+    out, err = capsys.readouterr()
+    assert "::warning::" in out and "review" not in record
+    assert all(c["method"] == "GET" or "anthropic" in c["url"] for c in http.calls)
+
+
+@pytest.mark.parametrize("text,stop", [
+    ("not json", "end_turn"), ('{"findings": "x" ', "end_turn"), ("[1, 2]", "end_turn"),
+    ('{"other": 1}', "end_turn"),
+])
+def test_every_other_json_problem_still_exits_one(http, capsys, text, stop):
+    code, record, out, err = cut_run(http, text, capsys, stop_reason=stop)
+    assert code == 1 and "review" not in record and "::warning::" not in out
+
+
+# ---- when the analysed head is remembered (usage comment head_sha) -----------------------
+
+def head_written(record):
+    """The head_sha stored by the run's usage write, or None."""
+    for _method, _url, body in record.get("usage_writes", []):
+        m = re.search(r'"head_sha":"([0-9a-f]+)"', body)
+        if m:
+            return m.group(1)
+    return None
+
+
+def test_head_is_recorded_when_the_answer_was_cut(http, capsys):
+    code, record, out, err = cut_run(http, first_complete_second_cut(), capsys)
+    assert code == 0 and head_written(record) == HEAD
+
+
+def test_head_is_recorded_when_the_cut_answer_had_no_complete_finding(http, capsys):
+    code, record, out, err = cut_run(http, two_finding_text()[:60], capsys)
+    assert code == 0 and "review" not in record and head_written(record) == HEAD
+
+
+def test_head_is_recorded_after_a_normal_answer_as_before(http, capsys):
+    code, record, out, err = cut_run(http, two_finding_text(), capsys, stop_reason="end_turn")
+    assert head_written(record) == HEAD
+
+
+@pytest.mark.parametrize("status", [400, 401, 429, 500, 503])
+def test_head_is_not_recorded_when_the_llm_api_fails(http, capsys, status):
+    record = {}
+    e2e_handler(http, record)
+    inner = http.handler
+    http.handler = lambda call: (FakeResponse(status, {"error": {"message": "x"}})
+                                 if "anthropic" in call["url"] else inner(call))
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 1
+    assert head_written(record) is None
+    assert "review" not in record
+
+
+def test_head_is_not_recorded_when_the_llm_request_fails_at_the_network_level(http, capsys):
+    import requests
+    record = {}
+    e2e_handler(http, record)
+    inner = http.handler
+
+    def handler(call):
+        if "anthropic" in call["url"]:
+            raise requests.ConnectionError("down")
+        return inner(call)
+
+    http.handler = handler
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 1
+    assert head_written(record) is None
+
+
+def test_head_is_not_recorded_when_posting_the_review_fails(http, capsys):
+    record = {}
+    e2e_handler(http, record)
+    inner = http.handler
+    http.handler = lambda call: (FakeResponse(500, {"message": "boom"})
+                                 if call["method"] == "POST" and call["url"].endswith("/pulls/12/reviews")
+                                 else inner(call))
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 1
+    assert head_written(record) is None                 # nothing was posted, so a rerun must analyse again
+
+
+def test_non_truncation_json_errors_do_not_record_the_head(http, capsys):
+    code, record, out, err = cut_run(http, "not json", capsys, stop_reason="end_turn")
+    assert code == 1 and head_written(record) is None
+
+
+def test_the_tokens_of_a_failed_run_are_still_counted_without_a_head(http, capsys):
+    code, record, out, err = cut_run(http, "not json", capsys, stop_reason="end_turn")
+    (_, _, body), = record["usage_writes"]
+    assert '"calls":1' in body and '"input_tokens":3' in body and "head_sha" not in body
