@@ -48,6 +48,15 @@ from tools.review_followup import KNOWN_BOT_LOGINS
 
 KST = timezone(timedelta(hours=9))
 DEFAULT_BASE = "backend-dev"
+
+# Skip reason codes written by the tools (tools.common.usage), as shown in the report.
+SKIP_REASON_LABELS = {
+    "draft": "draft", "same_head": "같은 head", "small_change": "변경 폭 작음",
+    "bot_author": "봇 PR", "docs_config_only": "문서/설정만", "skip_label": "skip-ai 라벨",
+    "non_member": "외부 작성자", "already_reviewed": "이미 리뷰됨",
+    "no_reviewable_lines": "리뷰 대상 줄 없음", "nothing_to_summarize": "요약할 내용 없음",
+    "no_earlier_review": "이전 리뷰 없음", "no_threads": "리뷰 스레드 없음",
+}
 DEFAULT_WINDOW_DAYS = 7
 OVER_HOURS = 24
 MIN_ROUNDS = 2
@@ -270,9 +279,35 @@ def aggregate(analyses):
     }
 
 
-def collect(repo, base, since_dt, until_dt):
+def aggregate_usage(per_pr):
+    """Sum per-PR usage ({tool: usage dict} for each merged PR) into report numbers.
+
+    Averages are over *all* merged PRs, so PRs where the LLM never ran count as zero.
+    """
+    totals = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "skipped": 0}
+    reasons = {}
+    for tools in per_pr:
+        for data in tools.values():
+            for key in totals:
+                totals[key] += data.get(key, 0)
+            for reason, n in data.get("skip_reasons", {}).items():
+                reasons[reason] = reasons.get(reason, 0) + n
+    count = len(per_pr)
+    return {
+        **totals,
+        "pr_count": count,
+        "avg_input_tokens": totals["input_tokens"] / count if count else None,
+        "avg_output_tokens": totals["output_tokens"] / count if count else None,
+        "skip_reasons": reasons,
+    }
+
+
+def collect(repo, base, since_dt, until_dt, with_usage=True):
     prs = fetch_merged_prs(repo, base, since_dt, until_dt)
-    return aggregate([analyze_pr(pr, github.list_timeline(repo, pr["number"])) for pr in prs])
+    metrics = aggregate([analyze_pr(pr, github.list_timeline(repo, pr["number"])) for pr in prs])
+    if with_usage:
+        metrics["usage"] = aggregate_usage([github.get_usage(repo, pr["number"]) for pr in prs])
+    return metrics
 
 
 # ---- Slack message ------------------------------------------------------
@@ -324,6 +359,7 @@ def build_message(metrics, config, base, since_dt, until_dt):
         period, escape_mrkdwn(base), metrics["pr_count"], reviewed, metrics["unreviewed_count"])
     if metrics["request_unanswered"]:
         lines.append("• 응답 없는 재요청 {}건은 재요청 응답 시간에서 제외".format(metrics["request_unanswered"]))
+    lines.extend(usage_lines(metrics.get("usage")))
 
     blocks = [
         {"type": "section", "text": {"type": "mrkdwn", "text": header}},
@@ -336,6 +372,26 @@ def build_message(metrics, config, base, since_dt, until_dt):
             ":warning: TODO: 위 정의가 기준선을 만든 정의와 같은지 아직 확인되지 않았습니다. 기준선 비교는 참고용입니다."}]})
     fallback = "주간 PR 리뷰 지표 ({}, base {}): 머지 PR {}개".format(period, base, metrics["pr_count"])
     return fallback, blocks
+
+
+def usage_lines(usage):
+    """Report lines for LLM cost, or [] when the metrics carry no usage."""
+    if not usage:
+        return []
+    if not usage["pr_count"]:
+        return ["• AI 사용량: 데이터 없음"]
+    if usage["calls"] == 0 and usage["skipped"] == 0:
+        return ["• AI 사용량: 기록 없음 (LLM 호출 0회)"]
+    lines = [
+        "• AI 토큰 (PR당 평균): 입력 {:,.0f} · 출력 {:,.0f}".format(
+            usage["avg_input_tokens"], usage["avg_output_tokens"]),
+        "• AI 호출 {}회 · 건너뜀 {}회".format(usage["calls"], usage["skipped"]),
+    ]
+    if usage["skip_reasons"]:
+        top = sorted(usage["skip_reasons"].items(), key=lambda item: (-item[1], item[0]))
+        lines.append("• 건너뛴 사유: " + ", ".join(
+            "{} {}".format(SKIP_REASON_LABELS.get(reason, reason), n) for reason, n in top))
+    return lines
 
 
 def aux_line(label, value_text, n):
@@ -435,7 +491,7 @@ def run(repo, base, since=None, until=None, dry_run=False, compare_baseline=Fals
         since = since or config["baseline"]["period_since"]
         until = until or config["baseline"]["period_until"]
     since_dt, until_dt = resolve_range(since, until, now)
-    metrics = collect(repo, base, since_dt, until_dt)
+    metrics = collect(repo, base, since_dt, until_dt, with_usage=not compare_baseline)
 
     if compare_baseline:
         print(render_comparison(metrics, config, base, since_dt, until_dt))

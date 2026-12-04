@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -501,7 +502,7 @@ def test_weekly_workflow_is_a_separate_minimal_file():
 
 # ---- CLI end to end (real clients, faked HTTP) --------------------------
 
-def e2e(http, record, prs, timelines):
+def e2e(http, record, prs, timelines, comments=None):
     def handler(call):
         url, method = call["url"], call["method"]
         if "slack.com" in url:
@@ -511,6 +512,10 @@ def e2e(http, record, prs, timelines):
         if url.endswith("/pulls"):
             record.setdefault("pulls_params", call["params"])
             return FakeResponse(200, prs)
+        if "/issues/" in url and url.endswith("/comments"):
+            number = int(url.rsplit("/", 2)[-2])
+            record.setdefault("comment_reads", []).append(number)
+            return FakeResponse(200, (comments or {}).get(number, []))
         for number, events in timelines.items():
             if url.endswith("/issues/{}/timeline".format(number)):
                 return FakeResponse(200, events)
@@ -614,3 +619,98 @@ def test_iter_pages_rejects_non_list_responses(http):
     http.queue(FakeResponse(200, {"message": "oops"}))
     with pytest.raises(GitHubError):
         list(github.iter_pages("/repos/me/sandbox/pulls"))
+
+
+# ---- AI usage in the report -------------------------------------------------
+
+def usage_comment(tool, **data):
+    full = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "skipped": 0, "skip_reasons": {}, **data}
+    body = "📊 AI 사용량 기록\n<!-- gh-noti:usage:{} {} -->".format(tool, json.dumps(full))
+    return {"id": 1, "body": body, "user": {"login": "github-actions[bot]"}}
+
+
+def u(**data):
+    return {"calls": 0, "input_tokens": 0, "output_tokens": 0, "skipped": 0, "skip_reasons": {}, **data}
+
+
+def test_aggregate_usage_averages_over_all_prs_including_those_without_llm_use():
+    per_pr = [
+        {"pr_summary": u(calls=1, input_tokens=1000, output_tokens=100),
+         "ai_review": u(calls=1, input_tokens=3000, output_tokens=300, skipped=1,
+                        skip_reasons={"same_head": 1})},
+        {"pr_summary": u(skipped=2, skip_reasons={"draft": 1, "bot_author": 1})},
+        {},   # the LLM never ran for this PR
+        {},
+    ]
+    result = wm.aggregate_usage(per_pr)
+    assert (result["calls"], result["skipped"]) == (2, 3)
+    assert result["avg_input_tokens"] == 1000 and result["avg_output_tokens"] == 100  # 4000/4, 400/4
+    assert result["skip_reasons"] == {"same_head": 1, "draft": 1, "bot_author": 1}
+
+
+def test_aggregate_usage_with_no_prs_has_no_average():
+    result = wm.aggregate_usage([])
+    assert result["avg_input_tokens"] is None and result["calls"] == 0
+
+
+def test_usage_lines_show_tokens_calls_skips_and_reasons():
+    usage = wm.aggregate_usage([
+        {"pr_summary": u(calls=2, input_tokens=2500, output_tokens=500, skipped=3,
+                         skip_reasons={"same_head": 2, "draft": 1})}])
+    lines = wm.usage_lines(usage)
+    assert lines[0] == "• AI 토큰 (PR당 평균): 입력 2,500 · 출력 500"
+    assert lines[1] == "• AI 호출 2회 · 건너뜀 3회"
+    assert lines[2] == "• 건너뛴 사유: 같은 head 2, draft 1"
+
+
+def test_usage_lines_when_nothing_was_recorded_or_there_are_no_prs():
+    assert wm.usage_lines(wm.aggregate_usage([{}, {}])) == ["• AI 사용량: 기록 없음 (LLM 호출 0회)"]
+    assert wm.usage_lines(wm.aggregate_usage([])) == ["• AI 사용량: 데이터 없음"]
+    assert wm.usage_lines(None) == []
+
+
+def test_unknown_skip_reason_is_shown_as_is():
+    usage = wm.aggregate_usage([{"x": u(skipped=1, skip_reasons={"new_reason": 1})}])
+    assert "new_reason 1" in wm.usage_lines(usage)[2]
+
+
+def test_message_contains_the_usage_lines(monkeypatch):
+    metrics = {**full_metrics(), "usage": wm.aggregate_usage(
+        [{"pr_summary": u(calls=1, input_tokens=900, output_tokens=90, skipped=1,
+                          skip_reasons={"small_change": 1})}])}
+    _, blocks = wm.build_message(metrics, CONFIG, "backend-dev", SINCE, UNTIL)
+    text = json.dumps(blocks, ensure_ascii=False)
+    assert "입력 900 · 출력 90" in text and "변경 폭 작음 1" in text
+
+
+def test_message_without_usage_is_unchanged(monkeypatch):
+    _, blocks = wm.build_message(full_metrics(), CONFIG, "backend-dev", SINCE, UNTIL)
+    assert "AI" not in json.dumps(blocks, ensure_ascii=False).replace("AI 요약", "")
+
+
+def test_cli_report_reads_usage_comments_of_every_merged_pr(http, capsys, week):
+    prs, timelines = week_data()
+    comments = {
+        1: [usage_comment("pr_summary", calls=1, input_tokens=6000, output_tokens=600)],
+        2: [usage_comment("ai_review", calls=1, input_tokens=12000, output_tokens=1200, skipped=1,
+                          skip_reasons={"same_head": 1})],
+        3: [{"id": 9, "user": {"login": "mallory"}, "body": usage_comment(
+            "pr_summary", calls=500, input_tokens=10 ** 9)["body"]}],   # forged: ignored
+    }
+    record = {}
+    e2e(http, record, prs, timelines, comments)
+    assert wm.main(["--repo", REPO, "--dry-run"]) == 0
+    assert sorted(record["comment_reads"]) == [1, 2, 3, 4, 5, 6]
+    assert all(c["method"] == "GET" for c in http.calls)
+    out, err = capsys.readouterr()
+    assert "입력 3,000 · 출력 300" in out          # (6000 + 12000) / 6 PRs
+    assert "AI 호출 2회 · 건너뜀 1회" in out and "같은 head 1" in out
+    assert "500" not in out.split("AI 호출")[1].split("\n")[0]
+    assert_no_secrets(out, err)
+
+
+def test_compare_baseline_does_not_read_usage(http, capsys):
+    record = {}
+    e2e(http, record, *week_data())
+    wm.main(["--repo", REPO, "--compare-baseline"])
+    assert "comment_reads" not in record
