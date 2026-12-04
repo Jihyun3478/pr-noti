@@ -202,4 +202,5 @@ def test_output_caps_are_small_and_named():
     from tools import ai_review, pr_summary, review_followup
     for cap in (pr_summary.LLM_MAX_TOKENS, ai_review.LLM_MAX_TOKENS, review_followup.LLM_MAX_TOKENS):
         assert 0 < cap <= 4000
-    assert ai_review.MAX_FINDINGS == 5
+    from tools.common import settings
+    assert settings.ai_review_limits()["max_findings"] == 3     # from config/llm.yml

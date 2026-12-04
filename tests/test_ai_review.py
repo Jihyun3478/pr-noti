@@ -232,12 +232,12 @@ def test_duplicate_locations_keep_the_first_only(env):
     assert [c["body"].split("\n")[0] for c in env.created[0]["comments"]] == ["[AI P1] 첫째"]
 
 
-def test_six_or_more_candidates_post_exactly_five(env):
+def test_six_or_more_candidates_post_exactly_the_configured_three(env):
     env.files = [file("src/Big.java", "@@ -0,0 +1,9 @@\n" + "\n".join("+int v{} = {};".format(i, i) for i in range(1, 10)))]
     env.llm_result = {"findings": [
         finding("src/Big.java", i, "int v{} = {};".format(i, i)) for i in range(1, 9)]}
     run()
-    assert posted_lines(env) == [("src/Big.java", i) for i in range(1, 6)]
+    assert posted_lines(env) == [("src/Big.java", i) for i in range(1, 4)]
 
 
 def test_zero_candidates_post_nothing_and_do_not_recheck_or_write(env):
@@ -440,12 +440,12 @@ def test_comment_that_arrived_during_the_analysis_is_still_respected(env):
     assert env.log.count("comments") == 2
 
 
-def test_exclusion_happens_before_the_five_comment_cap(env):
+def test_exclusion_happens_before_the_comment_cap(env):
     env.files = [file("src/Big.java", "@@ -0,0 +1,9 @@\n" + "\n".join("+int v{} = {};".format(i, i) for i in range(1, 10)))]
     env.llm_result = {"findings": [finding("src/Big.java", i, "int v{} = {};".format(i, i)) for i in range(1, 9)]}
     env.comments = [[existing("src/Big.java", 1), existing("src/Big.java", 2)]]
     run()
-    assert posted_lines(env) == [("src/Big.java", i) for i in range(3, 8)]
+    assert posted_lines(env) == [("src/Big.java", i) for i in range(3, 6)]
 
 
 def test_malformed_existing_comments_are_ignored(env):
@@ -900,7 +900,7 @@ def test_outcome_line_for_a_normal_post(env, capsys):
 
 
 def test_outcome_line_counts_every_kind_of_drop(env, capsys, monkeypatch):
-    monkeypatch.setattr(ar, "MAX_FINDINGS", 1)
+    set_max_findings(monkeypatch, 1)
     env.llm_result = {"findings": [
         finding(),                                   # kept
         finding(line=999),                           # not an added line      -> invalid
@@ -916,7 +916,7 @@ def test_outcome_line_counts_every_kind_of_drop(env, capsys, monkeypatch):
 
 
 def test_outcome_counts_add_up(env, capsys, monkeypatch):
-    monkeypatch.setattr(ar, "MAX_FINDINGS", 1)
+    set_max_findings(monkeypatch, 1)
     env.llm_result = {"findings": [finding(), finding(line=999), b_finding(1), b_finding(2)]}
     env.comments = [[existing(path="src/B.java", line=1)]]
     run()
@@ -1024,3 +1024,48 @@ def test_overlong_text_is_still_cut_by_the_safety_net(env):
     comment = env.created[0]["comments"][0]["body"]
     assert "가" * 121 not in comment and "나" * 801 not in comment
     assert "가" * 100 in comment and "나" * 700 in comment      # cut at 120 / 800, not at the prompt's 60 / 200
+
+
+# ---- the comment cap comes from config/llm.yml ---------------------------------------
+
+def set_max_findings(monkeypatch, n, tmp=None):
+    import tempfile
+    from pathlib import Path
+    path = Path(tempfile.mkdtemp()) / "llm.yml"
+    path.write_text("ai_review:\n  max_findings: {}\n".format(n), encoding="utf-8")
+    monkeypatch.setattr(settings, "CONFIG_PATH", path)
+
+
+def test_the_prompt_asks_for_at_most_the_configured_number(env):
+    env.llm_result = {"findings": []}
+    run()
+    assert "Find at most 3 problems" in env.llm_calls[0]["system"]
+    assert "at most 5 problems" not in env.llm_calls[0]["system"]
+
+
+def test_changing_the_config_changes_both_the_prompt_and_the_cap(env, monkeypatch):
+    set_max_findings(monkeypatch, 2)
+    env.files = [file("src/Big.java", "@@ -0,0 +1,9 @@\n" + "\n".join("+int v{} = {};".format(i, i) for i in range(1, 10)))]
+    env.llm_result = {"findings": [finding("src/Big.java", i, "int v{} = {};".format(i, i)) for i in range(1, 6)]}
+    run()
+    assert "Find at most 2 problems" in env.llm_calls[0]["system"]
+    assert posted_lines(env) == [("src/Big.java", 1), ("src/Big.java", 2)]
+
+
+def test_exactly_the_cap_is_not_over_cap(env, capsys):
+    env.files = [file("src/Big.java", "@@ -0,0 +1,9 @@\n" + "\n".join("+int v{} = {};".format(i, i) for i in range(1, 10)))]
+    env.llm_result = {"findings": [finding("src/Big.java", i, "int v{} = {};".format(i, i)) for i in range(1, 4)]}
+    run()
+    assert parsed(outcome_lines(capsys)[0])[0] == (3, 3, 3, 0, 0, 0)
+
+
+def test_four_valid_candidates_post_three_and_count_one_over_cap(env, capsys):
+    env.files = [file("src/Big.java", "@@ -0,0 +1,9 @@\n" + "\n".join("+int v{} = {};".format(i, i) for i in range(1, 10)))]
+    env.llm_result = {"findings": [finding("src/Big.java", i, "int v{} = {};".format(i, i)) for i in range(1, 5)]}
+    run()
+    assert len(posted_lines(env)) == 3
+    assert parsed(outcome_lines(capsys)[0])[0] == (4, 4, 3, 0, 0, 1)
+
+
+def test_there_is_no_hardcoded_cap_left_in_the_module():
+    assert not hasattr(ar, "MAX_FINDINGS")
