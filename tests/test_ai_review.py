@@ -868,3 +868,113 @@ def test_the_log_has_counts_but_no_paths(env, capsys):
     included = len(diff_order(env.llm_calls[0]["user"]))
     assert "[ai_review] diff budget: included {} file(s), omitted {}".format(included, 26 - included) in err
     assert "llm.py" not in err and "pr_summary" not in err
+
+
+# ---- one-line outcome log: candidates / valid / posted / dropped ---------------------
+
+def outcome_lines(capsys):
+    err = capsys.readouterr().err
+    return [l for l in err.splitlines() if "candidates=" in l]
+
+
+def b_finding(line=1):
+    return finding(path="src/B.java", line=line, title="B 문제", reason="B 이유",
+                   evidence="int a = 1;" if line == 1 else "int b = 2;")
+
+
+OUTCOME_RE = (r"^\[ai_review\] PR #12: candidates=(\d+) valid=(\d+) posted=(\d+) "
+              r"\(dropped: invalid=(\d+), already_commented=(\d+), over_cap=(\d+)\)( \[dry-run\])?$")
+
+
+def parsed(line):
+    m = re.match(OUTCOME_RE, line)
+    assert m, line
+    return tuple(int(g) for g in m.groups()[:6]), m.group(7)
+
+
+def test_outcome_line_for_a_normal_post(env, capsys):
+    run()
+    (line,) = outcome_lines(capsys)
+    assert line == ("[ai_review] PR #12: candidates=1 valid=1 posted=1 "
+                    "(dropped: invalid=0, already_commented=0, over_cap=0)")
+
+
+def test_outcome_line_counts_every_kind_of_drop(env, capsys, monkeypatch):
+    monkeypatch.setattr(ar, "MAX_FINDINGS", 1)
+    env.llm_result = {"findings": [
+        finding(),                                   # kept
+        finding(line=999),                           # not an added line      -> invalid
+        finding(line=12, evidence="not in the code"),  # evidence not quoted   -> invalid
+        "garbage",                                   # not even an object     -> invalid
+        b_finding(1),                                # covered by a comment   -> already_commented
+        b_finding(2),                                # valid but over the cap -> over_cap
+    ]}
+    env.comments = [[existing(path="src/B.java", line=1)]]
+    run()
+    (line,) = outcome_lines(capsys)
+    assert parsed(line)[0] == (6, 3, 1, 3, 1, 1)   # 3 invalid, 3 valid -1 commented -1 over cap
+
+
+def test_outcome_counts_add_up(env, capsys, monkeypatch):
+    monkeypatch.setattr(ar, "MAX_FINDINGS", 1)
+    env.llm_result = {"findings": [finding(), finding(line=999), b_finding(1), b_finding(2)]}
+    env.comments = [[existing(path="src/B.java", line=1)]]
+    run()
+    (candidates, valid, posted, invalid, already, over), _ = parsed(outcome_lines(capsys)[0])
+    assert (candidates, invalid) == (4, 1) and valid == candidates - invalid
+    assert posted == valid - already - over == 1
+
+
+def test_outcome_line_when_nothing_valid(env, capsys):
+    env.llm_result = {"findings": [finding(line=999), "x"]}
+    run()
+    (line,) = outcome_lines(capsys)
+    assert parsed(line) == ((2, 0, 0, 2, 0, 0), None)
+
+
+def test_outcome_line_when_the_llm_found_nothing(env, capsys):
+    env.llm_result = {"findings": []}
+    run()
+    assert parsed(outcome_lines(capsys)[0]) == ((0, 0, 0, 0, 0, 0), None)
+
+
+def test_outcome_line_when_every_candidate_was_already_commented(env, capsys):
+    env.comments = [[existing(line=11)]]
+    run()
+    assert parsed(outcome_lines(capsys)[0]) == ((1, 1, 0, 0, 1, 0), None)
+    assert env.created == []
+
+
+def test_outcome_line_when_the_head_moved(env, capsys):
+    env.heads = [HEAD, MOVED]
+    run()
+    assert parsed(outcome_lines(capsys)[0]) == ((1, 1, 0, 0, 0, 0), None)
+    assert env.created == []
+
+
+def test_outcome_line_in_dry_run_shows_what_would_be_posted(env, capsys):
+    run(dry_run=True)
+    assert parsed(outcome_lines(capsys)[0]) == ((1, 1, 1, 0, 0, 0), " [dry-run]")
+    assert env.created == []
+
+
+def test_outcome_line_counts_a_comment_github_rejected(env, capsys):
+    two_findings(env)
+    env.create_errors = [rejected("comments[1] line must be part of the diff")]
+    run()
+    assert parsed(outcome_lines(capsys)[0])[0][:3] == (2, 2, 1)   # 2 valid, only 1 got posted
+
+
+def test_outcome_line_has_counts_only(env, capsys):
+    env.llm_result = {"findings": [finding(title="비밀 제목 SECRET_TITLE", reason="SECRET_REASON",
+                                           evidence=EVIDENCE_A11)]}
+    run()
+    (line,) = outcome_lines(capsys)
+    for leaked in ("src/A.java", "SECRET_TITLE", "SECRET_REASON", "SELECT", "A.java"):
+        assert leaked not in line
+
+
+def test_no_outcome_line_when_the_run_is_skipped_before_the_llm(env, capsys):
+    env.pr["draft"] = True
+    run()
+    assert outcome_lines(capsys) == []

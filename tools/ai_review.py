@@ -167,16 +167,18 @@ def build_prompt(pr, rules, diff_text, existing):
 # ---- validation (code decides what may be posted) -----------------------
 
 def validate_findings(data, info):
-    """Return the candidates that pass every check, in the LLM's order.
+    """Return (valid, counts): the candidates that pass every check, in the LLM's order,
+    and {"candidates": n, "invalid": k} with n == len(valid) + k.
 
     A candidate must: have string path/title/reason/evidence, an integer line that is an
     ADDED line of that file's patch, a non-empty evidence that really occurs in the file's
-    code, and be the first one for its location. Anything else is discarded.
+    code, and be the first one for its location. Anything else counts as invalid (so does
+    every candidate beyond MAX_RAW_FINDINGS, which is not even inspected).
     """
     raw = data.get("findings") if isinstance(data, dict) else None
     if not isinstance(raw, list):
         print("[ai_review] LLM output discarded: `findings` is not a list", file=sys.stderr)
-        return []
+        return [], {"candidates": 0, "invalid": 0}
     valid, seen = [], set()
     for item in raw[:MAX_RAW_FINDINGS]:
         if not isinstance(item, dict):
@@ -199,7 +201,16 @@ def validate_findings(data, info):
         seen.add((path, line))
         valid.append({"path": path, "line": line, "title": title, "reason": reason,
                       "evidence": evidence})
-    return valid
+    return valid, {"candidates": len(raw), "invalid": len(raw) - len(valid)}
+
+
+def log_outcome(pr_number, counts, posted=0, already_commented=0, over_cap=0, dry_run=False):
+    """The one-line summary of a run's candidates (counts only: no path, title or text)."""
+    print("[ai_review] PR #{}: candidates={} valid={} posted={} (dropped: invalid={}, "
+          "already_commented={}, over_cap={}){}".format(
+              pr_number, counts["candidates"], counts["candidates"] - counts["invalid"], posted,
+              counts["invalid"], already_commented, over_cap, " [dry-run]" if dry_run else ""),
+          file=sys.stderr)
 
 
 def clean_text(text, limit, single_line=False):
@@ -378,9 +389,10 @@ def run(repo, pr_number, dry_run=False, force=False):
         github.list_review_comments(repo, pr_number))
     raw = llm.call_json(system, user, ["findings"], max_tokens=LLM_MAX_TOKENS)
     usage.note_head(head_sha)
-    findings = validate_findings(raw, info)
+    findings, counts = validate_findings(raw, info)
     if not findings:
         print("[ai_review] PR #{}: no valid P1 candidates; no review posted".format(pr_number))
+        log_outcome(pr_number, counts)
         return 0
 
     # Right before posting: the analysis is only valid for the commit it read.
@@ -388,18 +400,24 @@ def run(repo, pr_number, dry_run=False, force=False):
     if current_sha != head_sha:
         print("[ai_review] PR #{}: head moved {} -> {} during the analysis; review discarded".format(
             pr_number, head_sha[:7], current_sha[:7]))
+        log_outcome(pr_number, counts)
         return 0
     # Comments may have arrived (CodeRabbit, humans) while the LLM was working.
-    findings = drop_overlapping(findings, github.list_review_comments(repo, pr_number), head_sha)[
-        :MAX_FINDINGS]
+    fresh = drop_overlapping(findings, github.list_review_comments(repo, pr_number), head_sha)
+    already_commented = len(findings) - len(fresh)
+    findings = fresh[:MAX_FINDINGS]
+    over_cap = len(fresh) - len(findings)
     if not findings:
         print("[ai_review] PR #{}: every candidate was already commented; no review posted".format(
             pr_number))
+        log_outcome(pr_number, counts, already_commented=already_commented)
         return 0
 
     posted = submit_review(repo, pr_number, head_sha, findings, dry_run)
     if not dry_run:
         print("[ai_review] posted {} comment(s) on PR #{}".format(posted, pr_number))
+    log_outcome(pr_number, counts, posted=len(findings) if dry_run else posted,
+                already_commented=already_commented, over_cap=over_cap, dry_run=dry_run)
     return 0
 
 
