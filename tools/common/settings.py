@@ -88,3 +88,35 @@ def ai_review_limits(path=None):
             value = default
         limits[key] = value
     return limits
+
+
+def diff_filter_globs(path=None):
+    """Optional per-repo path filters from config/llm.yml.
+
+    Returns {"exclude_extra": [...], "skip_exempt": [...]}: the lists behind
+    `diff_exclude_extra_globs` and `skip_exempt_globs` (fnmatch globs, see diff_priority_tiers).
+    A missing key is an empty list. A value that is not a list of non-empty strings, or an
+    unreadable file, is ignored with a warning (that key only) and also gives an empty list.
+    """
+    path = Path(path) if path else CONFIG_PATH
+    keys = {"exclude_extra": "diff_exclude_extra_globs", "skip_exempt": "skip_exempt_globs"}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        print("[settings] cannot read {}; the extra path filters are off".format(path.name),
+              file=sys.stderr)
+        return {name: [] for name in keys}
+    if not isinstance(data, dict):
+        return {name: [] for name in keys}
+    result = {}
+    for name, key in keys.items():
+        value = data.get(key)
+        if value is None:
+            result[name] = []
+        elif _string_list(value):
+            result[name] = list(value)
+        else:
+            print("[settings] {} must be a list of non-empty strings; ignoring it".format(key),
+                  file=sys.stderr)
+            result[name] = []
+    return result

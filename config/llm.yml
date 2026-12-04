@@ -31,3 +31,20 @@ ai_review:
   title_chars: 60
   reason_chars: 200
   evidence_chars: 120
+
+# Per-repo path filters (optional). Both default to an empty list, which keeps the built-in
+# behaviour exactly. Patterns are fnmatch globs on the repo path, like diff_priority_tiers:
+# `*` also matches `/` (so `*.generated.*` matches at any depth), and matching is case-sensitive.
+# A value that is not a list of non-empty strings is ignored with a warning.
+#
+# diff_exclude_extra_globs: paths never sent to the LLM, in addition to the built-in list
+# (lockfiles, images, binaries, snapshots, minified and generated files). They count toward
+# the "excluded N of M file(s)" log line; their paths are never logged.
+#   example: ["*/migrations/*", "*.sql", "legacy/*", "*.csv"]
+diff_exclude_extra_globs: []
+
+# skip_exempt_globs: paths that must NOT be treated as docs/config when deciding to skip
+# "docs/config only" PRs. Use it for config that is really behaviour (runtime settings), so a
+# PR that only changes it is still summarized and reviewed.
+#   example: ["*application*.yml", "*application*.yaml", "src/main/resources/*"]
+skip_exempt_globs: []
