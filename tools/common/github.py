@@ -208,6 +208,12 @@ def list_review_comments(repo, pr):
     return paginate("/repos/{}/pulls/{}/comments".format(repo, pr))
 
 
+def list_recent_commits(repo, sha, limit=10):
+    """The `limit` newest commits reachable from `sha`, newest first (one request, no paging)."""
+    return request("GET", "/repos/{}/commits".format(repo),
+                   params={"sha": sha, "per_page": limit}) or []
+
+
 def list_timeline(repo, pr):
     """Timeline events of a PR (reviewed, review_requested, committed, ready_for_review, ...)."""
     return paginate("/repos/{}/issues/{}/timeline".format(repo, pr))

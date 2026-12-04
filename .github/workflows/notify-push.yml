@@ -1,0 +1,35 @@
+name: notify-push
+
+# Slack notice for pushes (merges included) to the default branch. PR-branch pushes are announced
+# by tools.pr_commits in pr-noti.yml, so they are deliberately not listed here.
+on:
+  push:
+    branches:
+      - main   # TODO: replace with the repository's default branch name
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Notify push
+        run: >-
+          python -m tools.notify_push --repo "$REPO" --ref "$REF"
+          --before "$BEFORE" --after "$AFTER" --pusher "$PUSHER"
+        env:
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          PUSHER: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}

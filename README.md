@@ -20,3 +20,8 @@
 - `--since/--until YYYY-MM-DD`: KST 기준, 둘 다 해당 날짜를 포함한다.
 - `--compare-baseline`: 기준선 기간(2026-08-05 ~ 2026-11-23, `backend-dev`)을 재현해 기준선과의 차이를 표로 출력한다(Slack 전송 없음). 재현되지 않으면 정의 차이 후보만 보여 주며 정의는 자동으로 바뀌지 않는다.
 - 기준선 값과 `definitions_verified`는 `config/metrics.yml`에 있다. 정의가 기준선과 같다고 확인되기 전까지 Slack 메시지에 TODO 경고가 붙는다.
+
+## 푸시 알림 (`tools.notify_push`)
+- `python -m tools.notify_push --repo OWNER/NAME --ref refs/heads/main --before SHA --after SHA --pusher NAME --dry-run`: 기본 브랜치 push의 Slack payload만 출력한다(GET만 사용).
+- `--before`가 `0000…`이면 새 브랜치로 보고 최근 커밋 최대 10개만 보여 준다.
+- 어떤 브랜치에서 실행할지는 `.github/workflows/notify-push.yml`의 `branches:`가 정한다. TODO: 기본 브랜치 이름으로 바꿔야 한다(지금은 `main`).
