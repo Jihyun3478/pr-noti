@@ -379,3 +379,33 @@ def test_docs_or_config_only_counts_extra_excluded_files_as_not_code():
     assert docs_or_config_only(mk("README.md", "data/big.csv")) is False             # csv is "code" today
     assert docs_or_config_only(mk("README.md", "data/big.csv"), exclude_extra=["*.csv"]) is True
     assert docs_or_config_only(mk("data/big.csv"), exclude_extra=["*.csv"]) is False   # nothing docs/config
+
+
+# ---- skip exemptions (config/llm.yml: skip_exempt_globs) -------------------------------
+
+@pytest.mark.parametrize("path,exempt,expected", [
+    ("src/main/resources/application.yaml", [], True),                       # config by default
+    ("src/main/resources/application.yaml", ["*application*.yaml"], False),
+    ("application.yaml", ["*application*.yaml"], False),                     # root level too
+    ("src/main/resources/application-prod.yml", ["*application*.yaml"], True),   # other extension
+    ("config/llm.yml", ["*application*.yaml"], True),
+    ("README.md", ["*application*.yaml"], True),                              # unrelated docs stay docs
+    ("src/main/resources/application.yaml", ["src/main/resources/*"], False),
+    ("src/main/resources/Application.yaml", ["*application*"], True),         # case-sensitive
+])
+def test_is_docs_or_config_with_exemptions(path, exempt, expected):
+    assert is_docs_or_config(path, exempt) is expected
+
+
+def test_no_exemptions_means_exactly_the_old_behaviour():
+    for path in ["README.md", "app.yml", "docs/a.txt", "src/App.java", "db/V1.sql", "x.properties"]:
+        assert is_docs_or_config(path) == is_docs_or_config(path, []) == is_docs_or_config(path, ())
+
+
+def test_an_exempt_file_makes_a_config_only_pr_not_docs_only():
+    mk = lambda *names: [{"filename": n} for n in names]  # noqa: E731
+    only_yaml = mk("src/main/resources/application.yaml")
+    assert docs_or_config_only(only_yaml) is True
+    assert docs_or_config_only(only_yaml, skip_exempt=["*application*.yaml"]) is False
+    assert docs_or_config_only(mk("README.md", "application.yaml"), skip_exempt=["*application*.yaml"]) is False
+    assert docs_or_config_only(mk("README.md", "app.yml"), skip_exempt=["*application*.yaml"]) is True

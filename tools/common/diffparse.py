@@ -138,11 +138,15 @@ _DOC_CONFIG_NAMES = {
 _DOC_CONFIG_DIRS = {"docs", "doc", ".github"}
 
 
-def is_docs_or_config(path):
+def is_docs_or_config(path, exempt_globs=()):
     """True for documentation and plain configuration files (no executable logic).
 
     XML and SQL are deliberately not listed: MyBatis mappers and migrations are code.
+    `exempt_globs` (config/llm.yml: skip_exempt_globs) names paths that must not count as
+    docs/config even though their name looks like it, e.g. runtime settings.
     """
+    if any(fnmatchcase(path, pattern) for pattern in exempt_globs):
+        return False
     lowered = path.lower()
     parts = lowered.split("/")
     name = parts[-1]
@@ -153,13 +157,13 @@ def is_docs_or_config(path):
     return name.endswith(_DOC_EXTENSIONS) or name.endswith(_CONFIG_EXTENSIONS)
 
 
-def docs_or_config_only(files, *, exclude_extra=()):
+def docs_or_config_only(files, *, exclude_extra=(), skip_exempt=()):
     """True when the PR changes files, every one of them docs/config or LLM-excluded, and
     at least one is docs/config (a lockfile-only PR is not 'docs')."""
     names = [entry.get("filename", "") for entry in files]
     if not names:
         return False
-    flags = [is_docs_or_config(name) for name in names]
+    flags = [is_docs_or_config(name, skip_exempt) for name in names]
     return any(flags) and all(
         flag or exclusion_reason(name, exclude_extra) is not None
         for flag, name in zip(flags, names))

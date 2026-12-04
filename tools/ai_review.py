@@ -412,7 +412,8 @@ def run(repo, pr_number, dry_run=False, force=False):
         return 0
     pr_files = github.list_pr_files(repo, pr_number)
     filters = settings.diff_filter_globs()
-    if docs_or_config_only(pr_files, exclude_extra=filters["exclude_extra"]):
+    if docs_or_config_only(pr_files, exclude_extra=filters["exclude_extra"],
+                           skip_exempt=filters["skip_exempt"]):
         print("[ai_review] PR #{}: only docs/config files changed; skipping".format(pr_number))
         usage.record_skip("ai_review", "docs_config_only")
         return 0

@@ -1337,3 +1337,45 @@ def test_a_pr_of_docs_and_extra_excluded_files_only_is_skipped(env, monkeypatch,
     env.files = [file("README.md", "@@ -1 +1,2 @@\n a\n+b"), file("db/V1.sql", SQL_PATCH)]
     run()
     assert nothing_happened(env) and skipped() == ["docs_config_only"]
+
+
+# ---- skip exemptions from config/llm.yml (skip_exempt_globs) --------------------------
+
+YAML_PATCH = "@@ -1,2 +1,3 @@\n a\n+SERVER_PORT_9090_MARKER\n b"
+
+
+def yaml_only(env):
+    env.files = [file("src/main/resources/application.yaml", YAML_PATCH)]
+
+
+def test_application_yaml_only_pr_is_skipped_by_default(env, capsys):
+    yaml_only(env)
+    run()
+    assert nothing_happened(env) and skipped() == ["docs_config_only"]
+    assert "application.yaml" not in capsys.readouterr().err
+
+
+def test_application_yaml_only_pr_is_reviewed_when_exempted(env, monkeypatch, tmp_path):
+    config_file(monkeypatch, tmp_path, "skip_exempt_globs: ['*application*.yaml']\n")
+    yaml_only(env)
+    env.llm_result = {"findings": []}
+    run()
+    assert len(env.llm_calls) == 1 and "SERVER_PORT_9090_MARKER" in env.llm_calls[0]["user"]
+    assert skipped() == []
+
+
+def test_a_bad_exemption_setting_warns_and_the_default_skip_applies_in_ai_review(env, monkeypatch, tmp_path, capsys):
+    config_file(monkeypatch, tmp_path, "skip_exempt_globs: 5\n")
+    yaml_only(env)
+    run()
+    assert nothing_happened(env)
+    assert "skip_exempt_globs must be a list of non-empty strings; ignoring it" in capsys.readouterr().err
+
+
+def test_an_exempt_file_is_not_excluded_from_the_prompt_just_because_of_its_name(env, monkeypatch, tmp_path):
+    """skip_exempt only decides about skipping; it never adds a file to the exclusions."""
+    config_file(monkeypatch, tmp_path, "skip_exempt_globs: ['*application*.yaml']\n")
+    env.files = FILES + [file("src/main/resources/application.yaml", YAML_PATCH)]
+    env.llm_result = {"findings": []}
+    run()
+    assert "SERVER_PORT_9090_MARKER" in env.llm_calls[0]["user"]

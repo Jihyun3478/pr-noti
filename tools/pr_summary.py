@@ -200,7 +200,8 @@ def run(repo, pr_number, dry_run=False, channel=None, resummary_percent=None):
     files = None
     if not (skip and thread_ts):  # a skipped PR with a thread needs nothing from GitHub
         files = github.list_pr_files(repo, pr_number)
-        if not skip and docs_or_config_only(files, exclude_extra=filters["exclude_extra"]):
+        if not skip and docs_or_config_only(
+                files, exclude_extra=filters["exclude_extra"], skip_exempt=filters["skip_exempt"]):
             skip = "docs_config_only"
     if skip:
         usage.record_skip("pr_summary", skip)

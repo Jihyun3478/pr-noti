@@ -799,3 +799,55 @@ def test_a_bad_extra_glob_setting_warns_and_is_ignored(env, monkeypatch, tmp_pat
     pr_summary.run(REPO, 12, channel=CHANNEL)
     assert "SQL_DIFF_MARKER" in env.llm_calls[0]["user"]
     assert "diff_exclude_extra_globs must be a list of non-empty strings; ignoring it" in capsys.readouterr().err
+
+
+# ---- skip exemptions from config/llm.yml (skip_exempt_globs) --------------------------
+
+YAML_ONLY = [{"filename": "src/main/resources/application.yaml", "status": "modified",
+              "additions": 4, "deletions": 1,
+              "patch": "@@ -1,2 +1,5 @@\n a\n+server.port: 9090\n b"}]
+
+
+def test_a_pr_that_only_changes_application_yaml_is_skipped_by_default(env):
+    env.files = YAML_ONLY
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == []
+    assert "문서/설정 파일만 변경되어 AI 요약을 생략했습니다." in message_text(env.posted[0])
+    assert skipped() == [("pr_summary", "docs_config_only")]
+
+
+def test_the_same_pr_is_summarized_once_the_file_is_exempted(env, monkeypatch, tmp_path):
+    use_config(monkeypatch, tmp_path, "skip_exempt_globs: ['*application*.yaml']\n")
+    env.files = YAML_ONLY
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert len(env.llm_calls) == 1 and "server.port: 9090" in env.llm_calls[0]["user"]
+    assert skipped() == []
+
+
+def test_an_empty_exemption_list_still_skips(env, monkeypatch, tmp_path):
+    use_config(monkeypatch, tmp_path, "skip_exempt_globs: []\n")
+    env.files = YAML_ONLY
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == []
+
+
+def test_a_bad_exemption_setting_warns_and_the_default_skip_applies(env, monkeypatch, tmp_path, capsys):
+    use_config(monkeypatch, tmp_path, "skip_exempt_globs: {a: 1}\n")
+    env.files = YAML_ONLY
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == []
+    assert "skip_exempt_globs must be a list of non-empty strings; ignoring it" in capsys.readouterr().err
+
+
+def test_exempting_one_file_does_not_unskip_an_unrelated_docs_pr(env, monkeypatch, tmp_path):
+    use_config(monkeypatch, tmp_path, "skip_exempt_globs: ['*application*.yaml']\n")
+    env.files = DOC_FILES
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == []
+
+
+def test_the_skip_log_has_no_paths(env, capsys):
+    env.files = YAML_ONLY
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    err = capsys.readouterr().err
+    assert "application.yaml" not in err and "[pr_summary] LLM call skipped: docs_config_only" in err
