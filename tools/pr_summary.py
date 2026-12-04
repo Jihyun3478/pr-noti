@@ -9,6 +9,7 @@ goes out with the code-computed facts alone.
 
 import argparse
 import os
+import re
 import sys
 
 from tools.common import github, llm, settings, slack, usage
@@ -31,6 +32,13 @@ SKIP_NOTES = {
     "docs_config_only": "문서/설정 파일만 변경되어 AI 요약을 생략했습니다.",
     "no_reviewable_diff": "AI가 읽을 변경 내용이 없어 요약을 생략했습니다.",
 }
+
+# Labels are fixed here, never produced by the LLM (it only returns content fields). Each one is
+# "<emoji> *<label>*"; the emoji is a literal Unicode character, not a Slack shortcode.
+LABEL_AUTHOR = "👤 *작성자*"
+LABEL_SIZE = "📏 *변경 규모*"
+LABEL_WHAT = "📝 *무엇이 바뀌었나*"
+LABEL_FOCUS = "👀 *리뷰어가 먼저 볼 곳*"
 
 SYSTEM_PROMPT = (
     "You summarize a GitHub pull request for its reviewers. "
@@ -69,9 +77,33 @@ def build_prompt(pr, diff_text):
     return SYSTEM_PROMPT, user
 
 
+# A label the LLM echoed at the start of a value ("📝 *무엇이 바뀌었나*: ...") would show up twice,
+# once from the code and once from the model, so it is dropped. Only a leading label is touched.
+_LABELS = r"(?:작성자|변경 규모|무엇이 바뀌었나|왜|리뷰어가 먼저 볼 곳)"
+_ECHOED_LABEL = re.compile(
+    r"^\s*(?:[👤📏📝👀]\ufe0f?\s*\*?{l}\*?"        # with its emoji
+    r"|\*{l}\*"                                 # bold
+    r"|{l}(?=\s*[:：]))"                          # plain, but only when followed by a colon
+    r"\s*[:：]?\s*".format(l=_LABELS))
+
+
+def strip_echoed_label(text):
+    while True:
+        stripped = _ECHOED_LABEL.sub("", text, count=1)
+        if stripped == text:
+            return text
+        text = stripped
+
+
 def validate_summary(data):
     """Return a cleaned summary dict, or None if the shape is wrong (output is discarded)."""
     what, why, focus = data.get("what_changed"), data.get("why"), data.get("review_focus")
+    if isinstance(what, str):
+        what = strip_echoed_label(what)
+    if isinstance(why, str):
+        why = strip_echoed_label(why)
+    if isinstance(focus, list):
+        focus = [strip_echoed_label(item) if isinstance(item, str) else item for item in focus]
     if not isinstance(what, str) or not what.strip():
         return None
     if not isinstance(why, str):
@@ -140,21 +172,21 @@ def build_message(pr, stats, summary, skip_reason=None):
         {"type": "section", "text": {
             "type": "mrkdwn", "text": "*<{}|#{} {}>*".format(pr["html_url"], number, title)}},
         {"type": "section", "fields": [
-            {"type": "mrkdwn", "text": "*작성자*\n" + author_text},
-            {"type": "mrkdwn", "text": "*변경 규모*\n파일 {}개 · +{} / -{}".format(
+            {"type": "mrkdwn", "text": LABEL_AUTHOR + "\n" + author_text},
+            {"type": "mrkdwn", "text": LABEL_SIZE + "\n파일 {}개 · +{} / -{}".format(
                 stats["files"], stats["additions"], stats["deletions"])},
         ]},
     ]
 
     if summary:
-        text = "*무엇이 바뀌었나*\n" + escape_mrkdwn(summary["what_changed"])
+        text = LABEL_WHAT + "\n" + escape_mrkdwn(summary["what_changed"])
         if summary["why"]:
             text += "\n\n*왜*\n" + escape_mrkdwn(summary["why"])
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": text}})
         if summary["review_focus"]:
             bullets = "\n".join("• " + escape_mrkdwn(item) for item in summary["review_focus"])
             blocks.append({"type": "section", "text": {
-                "type": "mrkdwn", "text": "*리뷰어가 먼저 볼 곳*\n" + bullets}})
+                "type": "mrkdwn", "text": LABEL_FOCUS + "\n" + bullets}})
     else:
         note = SKIP_NOTES.get(skip_reason, "요약을 생성하지 못해 변경 규모만 표시합니다.")
         blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": note}]})
