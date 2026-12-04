@@ -54,7 +54,7 @@ def _token_count(value):
 
 def _config():
     api_key = os.environ.get("LLM_API_KEY")
-    model = os.environ.get("LLM_MODEL")
+    model = "claude-sonnet-5-5"
     if not api_key:
         raise LLMError("LLM_API_KEY is not set")
     if not model:
