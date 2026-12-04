@@ -1443,3 +1443,11 @@ def test_the_no_diff_reason_reaches_the_usage_comment(http, capsys):
     assert not any("anthropic" in c["url"] for c in http.calls)
     (_, _, body), = record["usage_writes"]
     assert '"no_reviewable_diff":1' in body and '"calls":0' in body and '"skipped":1' in body
+
+
+def test_the_exclusion_count_is_logged_once_when_some_files_remain(env, monkeypatch, tmp_path, capsys):
+    config_file(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['db/*']\n")
+    env.files = [p_file("db/V1.sql"), file("src/A.java", "@@ -1,2 +1,3 @@\n a\n+KEPT\n b")]
+    run()
+    err = capsys.readouterr().err
+    assert err.count("excluded 1 of 2 file(s) from LLM input (extra=1)") == 1
