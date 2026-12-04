@@ -9,6 +9,7 @@ goes out with the code-computed facts alone.
 
 import argparse
 import os
+import re
 import sys
 
 from tools.common import github, llm, settings, slack, usage
@@ -76,9 +77,33 @@ def build_prompt(pr, diff_text):
     return SYSTEM_PROMPT, user
 
 
+# A label the LLM echoed at the start of a value ("📝 *무엇이 바뀌었나*: ...") would show up twice,
+# once from the code and once from the model, so it is dropped. Only a leading label is touched.
+_LABELS = r"(?:작성자|변경 규모|무엇이 바뀌었나|왜|리뷰어가 먼저 볼 곳)"
+_ECHOED_LABEL = re.compile(
+    r"^\s*(?:[👤📏📝👀]\ufe0f?\s*\*?{l}\*?"        # with its emoji
+    r"|\*{l}\*"                                 # bold
+    r"|{l}(?=\s*[:：]))"                          # plain, but only when followed by a colon
+    r"\s*[:：]?\s*".format(l=_LABELS))
+
+
+def strip_echoed_label(text):
+    while True:
+        stripped = _ECHOED_LABEL.sub("", text, count=1)
+        if stripped == text:
+            return text
+        text = stripped
+
+
 def validate_summary(data):
     """Return a cleaned summary dict, or None if the shape is wrong (output is discarded)."""
     what, why, focus = data.get("what_changed"), data.get("why"), data.get("review_focus")
+    if isinstance(what, str):
+        what = strip_echoed_label(what)
+    if isinstance(why, str):
+        why = strip_echoed_label(why)
+    if isinstance(focus, list):
+        focus = [strip_echoed_label(item) if isinstance(item, str) else item for item in focus]
     if not isinstance(what, str) or not what.strip():
         return None
     if not isinstance(why, str):

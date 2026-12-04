@@ -1026,6 +1026,35 @@ def test_the_rest_of_the_message_is_unchanged_apart_from_the_emoji(env):
     assert "*리뷰어가 먼저 볼 곳*\n• CartService\n• RedisConfig\n• CacheConfig" in plain
 
 
+def test_labels_the_llm_writes_itself_do_not_duplicate_the_code_labels(env):
+    env.llm_result = {
+        "what_changed": "📝 *무엇이 바뀌었나*: 캐시 추가 (👤 작성자 아님)",
+        "why": "왜: 성능",
+        "review_focus": ["👀 *리뷰어가 먼저 볼 곳* CartService", "*리뷰어가 먼저 볼 곳*"],
+    }
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    (message,) = env.posted
+    assert_labels(message, LABEL_EMOJI)                  # each code label exactly once
+    joined = "\n".join(texts(message))
+    assert "📝 *무엇이 바뀌었나*\n캐시 추가 (👤 작성자 아님)" in joined   # only the leading echo goes
+    assert "*왜*\n성능" in joined
+    assert "👀 *리뷰어가 먼저 볼 곳*\n• CartService" in joined
+    assert "📝📝" not in joined and "👀👀" not in joined and "📝 📝" not in joined
+
+
+def test_a_value_made_only_of_an_echoed_label_is_discarded():
+    assert pr_summary.validate_summary(
+        {"what_changed": "📝 *무엇이 바뀌었나*", "why": "", "review_focus": []}) is None
+
+
+def test_ordinary_content_is_not_touched_by_the_label_stripping():
+    summary = pr_summary.validate_summary(
+        {"what_changed": "작성자 필드를 추가했습니다.", "why": "왜냐하면 필요해서",
+         "review_focus": ["변경 규모 계산 로직"]})
+    assert summary == {"what_changed": "작성자 필드를 추가했습니다.", "why": "왜냐하면 필요해서",
+                       "review_focus": ["변경 규모 계산 로직"]}
+
+
 def test_the_llm_is_not_asked_for_labels(env):
     assert '"what_changed": string, "why": string, "review_focus"' in pr_summary.SYSTEM_PROMPT
     pr_summary.run(REPO, 12, channel=CHANNEL)
