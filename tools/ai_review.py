@@ -434,6 +434,7 @@ def run(repo, pr_number, dry_run=False, force=False):
     except llm.LLMTruncated as exc:
         # Cut off at max_tokens: keep the findings that were written completely.
         raw, truncated = {"findings": salvage_findings(exc.text)}, True
+        usage.note_head(head_sha)  # the model did answer (and was billed): do not pay again
     else:
         truncated = bool(getattr(raw, "truncated", False))
         usage.note_head(head_sha)
@@ -487,6 +488,7 @@ def main(argv=None):
         return run(args.repo, args.pr, dry_run=args.dry_run, force=args.force)
     except (GitHubError, LLMError, OSError) as exc:
         print("error: {}".format(exc), file=sys.stderr)
+        usage.forget_head()  # a failed run is retried: only an answered analysis marks the head
         return 1
     finally:
         usage.flush(args.repo, args.pr, "ai_review", dry_run=args.dry_run)

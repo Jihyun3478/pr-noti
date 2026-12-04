@@ -30,6 +30,11 @@ def note_head(head_sha):
     _notes["head_sha"] = head_sha
 
 
+def forget_head():
+    """Do not store a head SHA for this run (it failed, so the same head must be retried)."""
+    _notes.pop("head_sha", None)
+
+
 def reset():
     del _skips[:]
     _notes.clear()

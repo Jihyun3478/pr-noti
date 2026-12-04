@@ -1212,3 +1212,79 @@ def test_a_cut_answer_in_dry_run_warns_and_writes_nothing(http, capsys):
 def test_every_other_json_problem_still_exits_one(http, capsys, text, stop):
     code, record, out, err = cut_run(http, text, capsys, stop_reason=stop)
     assert code == 1 and "review" not in record and "::warning::" not in out
+
+
+# ---- when the analysed head is remembered (usage comment head_sha) -----------------------
+
+def head_written(record):
+    """The head_sha stored by the run's usage write, or None."""
+    for _method, _url, body in record.get("usage_writes", []):
+        m = re.search(r'"head_sha":"([0-9a-f]+)"', body)
+        if m:
+            return m.group(1)
+    return None
+
+
+def test_head_is_recorded_when_the_answer_was_cut(http, capsys):
+    code, record, out, err = cut_run(http, first_complete_second_cut(), capsys)
+    assert code == 0 and head_written(record) == HEAD
+
+
+def test_head_is_recorded_when_the_cut_answer_had_no_complete_finding(http, capsys):
+    code, record, out, err = cut_run(http, two_finding_text()[:60], capsys)
+    assert code == 0 and "review" not in record and head_written(record) == HEAD
+
+
+def test_head_is_recorded_after_a_normal_answer_as_before(http, capsys):
+    code, record, out, err = cut_run(http, two_finding_text(), capsys, stop_reason="end_turn")
+    assert head_written(record) == HEAD
+
+
+@pytest.mark.parametrize("status", [400, 401, 429, 500, 503])
+def test_head_is_not_recorded_when_the_llm_api_fails(http, capsys, status):
+    record = {}
+    e2e_handler(http, record)
+    inner = http.handler
+    http.handler = lambda call: (FakeResponse(status, {"error": {"message": "x"}})
+                                 if "anthropic" in call["url"] else inner(call))
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 1
+    assert head_written(record) is None
+    assert "review" not in record
+
+
+def test_head_is_not_recorded_when_the_llm_request_fails_at_the_network_level(http, capsys):
+    import requests
+    record = {}
+    e2e_handler(http, record)
+    inner = http.handler
+
+    def handler(call):
+        if "anthropic" in call["url"]:
+            raise requests.ConnectionError("down")
+        return inner(call)
+
+    http.handler = handler
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 1
+    assert head_written(record) is None
+
+
+def test_head_is_not_recorded_when_posting_the_review_fails(http, capsys):
+    record = {}
+    e2e_handler(http, record)
+    inner = http.handler
+    http.handler = lambda call: (FakeResponse(500, {"message": "boom"})
+                                 if call["method"] == "POST" and call["url"].endswith("/pulls/12/reviews")
+                                 else inner(call))
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 1
+    assert head_written(record) is None                 # nothing was posted, so a rerun must analyse again
+
+
+def test_non_truncation_json_errors_do_not_record_the_head(http, capsys):
+    code, record, out, err = cut_run(http, "not json", capsys, stop_reason="end_turn")
+    assert code == 1 and head_written(record) is None
+
+
+def test_the_tokens_of_a_failed_run_are_still_counted_without_a_head(http, capsys):
+    code, record, out, err = cut_run(http, "not json", capsys, stop_reason="end_turn")
+    (_, _, body), = record["usage_writes"]
+    assert '"calls":1' in body and '"input_tokens":3' in body and "head_sha" not in body
