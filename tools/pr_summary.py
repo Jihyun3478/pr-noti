@@ -11,7 +11,7 @@ import argparse
 import os
 import sys
 
-from tools.common import github, llm, slack, usage
+from tools.common import github, llm, settings, slack, usage
 from tools.common.diffparse import docs_or_config_only, filter_for_llm, truncate_for_llm
 from tools.common.github import GitHubError
 from tools.common.llm import LLMError
@@ -105,6 +105,24 @@ def summarize(pr, files):
     return summary
 
 
+def pr_lines(pr):
+    """Changed lines (additions + deletions) from the PR object, or None if it lacks them."""
+    additions, deletions = pr.get("additions"), pr.get("deletions")
+    if isinstance(additions, int) and isinstance(deletions, int):
+        return additions + deletions
+    return None
+
+
+def change_percent(previous, current):
+    """How far the changed-line count moved since the last summary, in percent.
+
+    None when either count is unknown: without a baseline there is no basis to skip.
+    """
+    if not isinstance(previous, int) or isinstance(previous, bool) or current is None:
+        return None
+    return abs(current - previous) * 100.0 / max(previous, 1)
+
+
 def build_message(pr, stats, summary, skip_reason=None):
     """Return (fallback_text, blocks). All user-facing strings are Korean."""
     number = pr["number"]
@@ -141,12 +159,14 @@ def build_message(pr, stats, summary, skip_reason=None):
     return fallback, blocks
 
 
-def run(repo, pr_number, dry_run=False, channel=None):
+def run(repo, pr_number, dry_run=False, channel=None, resummary_percent=None):
     """Post the summary as a new thread root, or refresh the existing root message.
 
     Idempotency is keyed on `summarized_sha` (the head the stored summary describes), not on
-    the existence of a thread: a thread whose summary failed or is for an older head is
-    summarized again and the root message is edited in place with chat.update.
+    the existence of a thread. A thread whose summary failed (no summarized_sha) is always
+    retried. A thread with a good summary for an older head is re-summarized only when the
+    changed-line count moved by at least `resummary_percent` since that summary (config/llm.yml);
+    the root message is then edited in place with chat.update.
     """
     pr = github.get_pr(repo, pr_number)
     if pr.get("draft"):
@@ -162,6 +182,15 @@ def run(repo, pr_number, dry_run=False, channel=None):
             pr_number, head_sha[:7]))
         usage.record_skip("pr_summary", "same_head")
         return 0
+    if thread_ts and state.get("summarized_sha"):
+        percent = settings.resummary_change_percent() if resummary_percent is None \
+            else resummary_percent
+        change = change_percent(state.get("summarized_lines"), pr_lines(pr))
+        if change is not None and change < percent:
+            print("[pr_summary] PR #{}: changed lines moved {:.0f}% since the last summary "
+                  "(< {:g}%); keeping it".format(pr_number, change, percent))
+            usage.record_skip("pr_summary", "small_change")
+            return 0
 
     skip = "bot_author" if usage.is_bot_author(pr) else None
     files = None
@@ -181,15 +210,18 @@ def run(repo, pr_number, dry_run=False, channel=None):
 
     if thread_ts:
         return _refresh_root(repo, pr_number, state, channel, head_sha, summary, text, blocks,
-                             dry_run)
+                             dry_run, stats["additions"] + stats["deletions"])
 
     ts = slack.post_message(channel, text, blocks=blocks, dry_run=dry_run)
     saved = {"channel": channel, "thread_ts": ts, "last_sha": head_sha}
     if summary:
         saved["summarized_sha"] = head_sha  # a fallback message is retried on the next run
+        saved["summarized_lines"] = stats["additions"] + stats["deletions"]
     if dry_run:
         print("[dry-run] would save PR state: channel={} thread_ts=<new ts> last_sha={}{}".format(
-            channel, head_sha, " summarized_sha=" + head_sha if summary else ""))
+            channel, head_sha,
+            " summarized_sha={} summarized_lines={}".format(head_sha, saved["summarized_lines"])
+            if summary else ""))
         return 0
 
     try:
@@ -202,7 +234,8 @@ def run(repo, pr_number, dry_run=False, channel=None):
     return 0
 
 
-def _refresh_root(repo, pr_number, state, channel, head_sha, summary, text, blocks, dry_run):
+def _refresh_root(repo, pr_number, state, channel, head_sha, summary, text, blocks, dry_run,
+                  lines):
     """Edit the existing root message (never post a new one) and record the summarized head."""
     channel = state.get("channel") or channel
     thread_ts = state["thread_ts"]
@@ -220,11 +253,12 @@ def _refresh_root(repo, pr_number, state, channel, head_sha, summary, text, bloc
             pr_number), file=sys.stderr)
         return 0
     if dry_run:
-        print("[dry-run] would save PR state: summarized_sha={}".format(head_sha))
+        print("[dry-run] would save PR state: summarized_sha={} summarized_lines={}".format(
+            head_sha, lines))
         return 0
 
     try:
-        github.set_state(repo, pr_number, summarized_sha=head_sha)
+        github.set_state(repo, pr_number, summarized_sha=head_sha, summarized_lines=lines)
     except GitHubError:
         print("[pr_summary] Slack message was updated (ts={}) but saving summarized_sha failed; "
               "a re-run will update it again".format(thread_ts), file=sys.stderr)

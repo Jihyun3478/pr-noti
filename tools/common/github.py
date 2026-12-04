@@ -23,7 +23,7 @@ STATE_HEADER = "🔗 Slack 스레드 연결됨"
 STATE_MARKER = "<!-- gh-noti:state"
 STATE_AUTHOR_ENV = "PR_NOTI_STATE_AUTHOR"
 DEFAULT_STATE_AUTHOR = "github-actions[bot]"
-STATE_KEYS = frozenset({"channel", "thread_ts", "last_sha", "summarized_sha", "followup_sha"})
+STATE_KEYS = frozenset({"channel", "thread_ts", "last_sha", "summarized_sha", "summarized_lines", "followup_sha"})
 _STATE_RE = re.compile(r"<!-- gh-noti:state (\{.*?\}) -->", re.DOTALL)
 
 

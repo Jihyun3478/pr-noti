@@ -125,7 +125,8 @@ def test_posts_summary_and_saves_state(env):
     assert "조회 성능 개선" in text
 
     assert env.state_writes == [{"channel": CHANNEL, "thread_ts": "1700.0001",
-                                 "last_sha": HEAD_SHA, "summarized_sha": HEAD_SHA}]
+                                 "last_sha": HEAD_SHA, "summarized_sha": HEAD_SHA,
+                                 "summarized_lines": 535}]
 
 
 def test_size_is_computed_by_code_including_unreviewable_files(env):
@@ -199,7 +200,8 @@ def test_thread_without_summarized_sha_is_summarized_and_root_is_updated(env):
     (upd,) = env.updated
     assert upd["channel"] == CHANNEL and upd["ts"] == "1700.0001"
     assert "장바구니 캐시 전략을 추가했습니다." in json.dumps(upd["blocks"], ensure_ascii=False)
-    assert env.state_writes == [{"summarized_sha": HEAD_SHA}]  # thread_ts/channel stay as they were
+    # thread_ts/channel stay as they were
+    assert env.state_writes == [{"summarized_sha": HEAD_SHA, "summarized_lines": 535}]
 
 
 def test_llm_failure_on_existing_thread_shows_fallback_and_records_nothing(env):
@@ -222,10 +224,10 @@ def test_llm_failure_after_an_earlier_good_summary_keeps_that_summary(env):
 
 
 def test_synchronize_with_new_head_resummarizes_and_updates(env):
-    env.state = thread_state(summarized_sha="older-head")
+    env.state = thread_state(summarized_sha="older-head", summarized_lines=100)  # 100 -> 535 lines
     assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
     assert len(env.llm_calls) == 1 and len(env.updated) == 1 and env.posted == []
-    assert env.state_writes == [{"summarized_sha": HEAD_SHA}]
+    assert env.state_writes == [{"summarized_sha": HEAD_SHA, "summarized_lines": 535}]
 
 
 def test_channel_falls_back_to_env_when_state_has_none(env):
@@ -601,3 +603,77 @@ def test_pr_with_code_among_docs_is_still_summarized(env):
     env.files = DOC_FILES + [FILES[0]]
     pr_summary.run(REPO, 12, channel=CHANNEL)
     assert len(env.llm_calls) == 1 and skipped() == []
+
+
+# ---- re-summarize only on a big change (config/llm.yml) --------------------
+
+def with_lines(additions, deletions):
+    return make_pr(additions=additions, deletions=deletions)
+
+
+@pytest.mark.parametrize("previous,current,percent,resummarizes", [
+    (100, 129, 30, False),   # +29%
+    (100, 130, 30, True),    # exactly N% counts ("N% or more")
+    (100, 70, 30, True),     # shrinking counts as much as growing
+    (100, 71, 30, False),
+    (100, 100, 30, False),   # same size, different commits
+    (100, 101, 0, True),     # N=0: every new head
+    (0, 5, 30, True),        # an empty baseline cannot divide by zero
+    (0, 0, 30, False),
+])
+def test_resummary_threshold(env, previous, current, percent, resummarizes):
+    env.pr = with_lines(current, 0)
+    env.state = thread_state(summarized_sha="older", summarized_lines=previous)
+    pr_summary.run(REPO, 12, channel=CHANNEL, resummary_percent=percent)
+    assert len(env.llm_calls) == (1 if resummarizes else 0)
+    assert len(env.updated) == (1 if resummarizes else 0)
+    if not resummarizes:
+        assert env.state_writes == [] and "list_pr_files" not in env.calls  # cheap exit
+        assert skipped() == [("pr_summary", "small_change")]
+
+
+def test_small_change_is_logged_with_the_numbers(env, capsys):
+    env.pr = with_lines(110, 0)
+    env.state = thread_state(summarized_sha="older", summarized_lines=100)
+    pr_summary.run(REPO, 12, channel=CHANNEL, resummary_percent=30)
+    assert "moved 10% since the last summary (< 30%)" in capsys.readouterr().out
+
+
+def test_fallback_thread_is_retried_even_for_a_tiny_change(env):
+    """No summarized_sha means the last attempt failed: the threshold does not apply."""
+    env.pr = with_lines(100, 0)
+    env.state = thread_state(summarized_lines=100)
+    pr_summary.run(REPO, 12, channel=CHANNEL, resummary_percent=90)
+    assert len(env.llm_calls) == 1 and len(env.updated) == 1
+
+
+def test_unknown_baseline_resummarizes(env):
+    """A summary stored before summarized_lines existed has nothing to compare with."""
+    env.pr = with_lines(100, 0)
+    env.state = thread_state(summarized_sha="older")
+    pr_summary.run(REPO, 12, channel=CHANNEL, resummary_percent=90)
+    assert len(env.llm_calls) == 1
+
+
+def test_pr_without_line_totals_resummarizes(env):
+    env.state = thread_state(summarized_sha="older", summarized_lines=100)
+    pr_summary.run(REPO, 12, channel=CHANNEL, resummary_percent=90)  # make_pr has no additions
+    assert len(env.llm_calls) == 1
+
+
+def test_threshold_comes_from_the_config_file_by_default(env, monkeypatch):
+    seen = []
+    monkeypatch.setattr(pr_summary.settings, "resummary_change_percent",
+                        lambda: seen.append(1) or 50.0)
+    env.pr = with_lines(140, 0)  # +40%: below the configured 50
+    env.state = thread_state(summarized_sha="older", summarized_lines=100)
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert seen == [1] and env.llm_calls == []
+
+
+def test_a_failed_resummary_keeps_the_old_baseline(env):
+    env.pr = with_lines(300, 0)
+    env.state = thread_state(summarized_sha="older", summarized_lines=100)
+    env.llm_result = llm.LLMError("boom")
+    pr_summary.run(REPO, 12, channel=CHANNEL, resummary_percent=30)
+    assert env.state_writes == [] and env.updated == []

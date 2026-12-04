@@ -1,0 +1,7 @@
+# Cost controls for the LLM-backed tools.
+#
+# resummary_change_percent: once a PR thread has a good summary, the summary is rebuilt
+# only when the changed-line count (additions + deletions) differs from the count at the
+# last summary by at least this many percent. A thread with no summary yet (fallback) is
+# always retried. 0 means "re-summarize on every new head".
+resummary_change_percent: 30
