@@ -327,7 +327,7 @@ def run(repo, pr_number, dry_run=False):
         return 0
 
     head_sha = pr["head"]["sha"]
-    if head_sha == state.get("summarized_sha"):
+    if head_sha == state.get("followup_sha"):
         print("[review_followup] head {} already summarized; skipping".format(head_sha[:7]))
         return 0
 
@@ -357,13 +357,13 @@ def run(repo, pr_number, dry_run=False):
     text, blocks, counts = build_message(entries, head_sha)
     ts = slack.post_message(channel, text, blocks=blocks, thread_ts=thread_ts, dry_run=dry_run)
     if dry_run:
-        print("[dry-run] would save PR state: summarized_sha={}".format(head_sha))
+        print("[dry-run] would save PR state: followup_sha={}".format(head_sha))
         return 0
 
     try:
-        github.set_state(repo, pr_number, summarized_sha=head_sha)
+        github.set_state(repo, pr_number, followup_sha=head_sha)
     except GitHubError:
-        print("[review_followup] Slack reply was posted (ts={}) but saving summarized_sha failed; "
+        print("[review_followup] Slack reply was posted (ts={}) but saving followup_sha failed; "
               "a re-run would post it again".format(ts), file=sys.stderr)
         raise
     print("[review_followup] posted follow-up for PR #{}: {}".format(pr_number, counts))
