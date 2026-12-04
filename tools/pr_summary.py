@@ -1,4 +1,4 @@
-"""Post a PR summary to Slack and remember the thread in the PR state comment.
+"""Post a PR summary to Slack (or refresh it) and remember the thread in the PR state comment.
 
 Usage: python -m tools.pr_summary --repo OWNER/NAME --pr N [--dry-run]
 
@@ -135,14 +135,23 @@ def build_message(pr, stats, summary):
 
 
 def run(repo, pr_number, dry_run=False, channel=None):
+    """Post the summary as a new thread root, or refresh the existing root message.
+
+    Idempotency is keyed on `summarized_sha` (the head the stored summary describes), not on
+    the existence of a thread: a thread whose summary failed or is for an older head is
+    summarized again and the root message is edited in place with chat.update.
+    """
     pr = github.get_pr(repo, pr_number)
     if pr.get("draft"):
         print("[pr_summary] PR #{} is a draft; nothing to do".format(pr_number))
         return 0
 
+    head_sha = pr["head"]["sha"]
     state = github.get_state(repo, pr_number)
-    if state.get("thread_ts"):
-        print("[pr_summary] PR #{} already has a Slack thread; skipping".format(pr_number))
+    thread_ts = state.get("thread_ts")
+    if thread_ts and state.get("summarized_sha") == head_sha:
+        print("[pr_summary] PR #{} head {} already summarized; skipping".format(
+            pr_number, head_sha[:7]))
         return 0
 
     files = github.list_pr_files(repo, pr_number)
@@ -150,19 +159,57 @@ def run(repo, pr_number, dry_run=False, channel=None):
     summary = summarize(pr, files)
     text, blocks = build_message(pr, stats, summary)
 
+    if thread_ts:
+        return _refresh_root(repo, pr_number, state, channel, head_sha, summary, text, blocks,
+                             dry_run)
+
     ts = slack.post_message(channel, text, blocks=blocks, dry_run=dry_run)
+    saved = {"channel": channel, "thread_ts": ts, "last_sha": head_sha}
+    if summary:
+        saved["summarized_sha"] = head_sha  # a fallback message is retried on the next run
     if dry_run:
-        print("[dry-run] would save PR state: channel={} thread_ts=<new ts> last_sha={}".format(
-            channel, pr["head"]["sha"]))
+        print("[dry-run] would save PR state: channel={} thread_ts=<new ts> last_sha={}{}".format(
+            channel, head_sha, " summarized_sha=" + head_sha if summary else ""))
         return 0
 
     try:
-        github.set_state(repo, pr_number, channel=channel, thread_ts=ts, last_sha=pr["head"]["sha"])
+        github.set_state(repo, pr_number, **saved)
     except GitHubError:
         print("[pr_summary] Slack message was posted (ts={}) but saving PR state failed; "
               "a re-run would post a duplicate".format(ts), file=sys.stderr)
         raise
     print("[pr_summary] posted summary for PR #{} (thread_ts={})".format(pr_number, ts))
+    return 0
+
+
+def _refresh_root(repo, pr_number, state, channel, head_sha, summary, text, blocks, dry_run):
+    """Edit the existing root message (never post a new one) and record the summarized head."""
+    channel = state.get("channel") or channel
+    thread_ts = state["thread_ts"]
+
+    if summary is None and state.get("summarized_sha"):
+        # An earlier run stored a real summary for an older head. A fallback would replace
+        # it with less information, so keep it and retry on the next run.
+        print("[pr_summary] PR #{}: no usable summary for head {}; keeping the previous one".format(
+            pr_number, head_sha[:7]), file=sys.stderr)
+        return 0
+
+    slack.update_message(channel, thread_ts, text, blocks=blocks, dry_run=dry_run)
+    if summary is None:
+        print("[pr_summary] PR #{}: showing size only; will retry on the next run".format(
+            pr_number), file=sys.stderr)
+        return 0
+    if dry_run:
+        print("[dry-run] would save PR state: summarized_sha={}".format(head_sha))
+        return 0
+
+    try:
+        github.set_state(repo, pr_number, summarized_sha=head_sha)
+    except GitHubError:
+        print("[pr_summary] Slack message was updated (ts={}) but saving summarized_sha failed; "
+              "a re-run will update it again".format(thread_ts), file=sys.stderr)
+        raise
+    print("[pr_summary] updated summary for PR #{} (thread_ts={})".format(pr_number, thread_ts))
     return 0
 
 

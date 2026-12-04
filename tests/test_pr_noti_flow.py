@@ -3,9 +3,10 @@
 On `synchronize`, the `summary` and `commits` jobs start at the same time (jobs of one
 workflow run are parallel). These tests pin why that is safe:
 
-- `summary` writes state only when there is NO thread yet; `commits` writes state only when
-  a thread already EXISTS. The two writes are mutually exclusive, so they cannot overwrite
-  each other, and `summary` creates the thread exactly once.
+- `summary` creates the thread (a new root message) only when there is NO thread yet, so it
+  is created exactly once. With a thread, `summary` edits the root message in place
+  (chat.update) when `summarized_sha` is not the current head, and never posts a new message.
+  It writes `summarized_sha`; `commits` writes `last_sha`: different keys of the same state.
 - If `commits` reads the state before `summary` has written it, it skips: nothing is lost,
   because the summary already covers the head it saw and `last_sha` is set to that head.
 - Different workflow runs of one PR never overlap (concurrency group, no cancel). GitHub
@@ -62,8 +63,8 @@ def test_opened_then_immediate_push_is_covered_even_if_the_opened_run_is_replace
     }
     # ... and the surviving synchronize run starts `summary` (thread creation) and `commits`.
     assert {"summary", "commits"} <= jobs_started("synchronize")
-    # tools.pr_summary is the idempotency guard: with a thread it exits before doing any work
-    # (see test_extra_summary_run_is_a_noop_when_a_thread_exists below).
+    # tools.pr_summary is the idempotency guard: it skips when summarized_sha == head
+    # (see test_extra_summary_run_is_a_noop_when_the_head_is_already_summarized below).
 
 
 def test_summary_and_commits_jobs_are_independent_and_use_distinct_modules():
@@ -87,6 +88,7 @@ class Flow:
         self.head = chain[-1]
         self.state = dict(state or {})
         self.posts = []                 # {"job", "thread_ts"}
+        self.updates = []               # {"job", "ts"}: chat.update calls on the root message
         self.writes = []                # {"job", "keys"}
         self.llm_calls = 0
         self.hooks = {}
@@ -101,6 +103,7 @@ class Flow:
         monkeypatch.setattr(github, "list_commits", lambda r, p: [self._commit(s) for s in self.chain])
         monkeypatch.setattr(llm, "call_json", self._call_json)
         monkeypatch.setattr(slack, "post_message", self._post_message)
+        monkeypatch.setattr(slack, "update_message", self._update_message)
 
     @property
     def job(self):
@@ -144,6 +147,11 @@ class Flow:
         ts = "ts-{}".format(len(self.posts) + 1)
         self.posts.append({"job": self.job, "thread_ts": thread_ts, "ts": ts})
         self._fire("post_message")
+        return ts
+
+    def _update_message(self, channel, ts, text, blocks=None, dry_run=False):
+        self.updates.append({"job": self.job, "ts": ts})
+        self._fire("post_message")  # same interleaving point: the job is talking to Slack
         return ts
 
     def _run(self, name, fn):
@@ -210,23 +218,35 @@ def test_first_push_without_thread_creates_exactly_one_thread(monkeypatch, order
 
 
 @ordering_param
-def test_push_to_pr_with_thread_replies_once_and_summary_does_nothing(monkeypatch, ordering):
+def test_push_to_pr_with_thread_replies_once_and_summary_edits_the_root(monkeypatch, ordering):
     f = Flow(monkeypatch, [H0, H1, H2],
-             state={"channel": CHANNEL, "thread_ts": "ts-0", "last_sha": H0})
+             state={"channel": CHANNEL, "thread_ts": "ts-0", "last_sha": H0, "summarized_sha": H0})
     ordering(f)
 
-    assert f.top_level == [] and len(f.replies) == 1
+    assert f.top_level == [] and len(f.replies) == 1  # summary never posts a second root
     assert f.replies[0]["job"] == "commits" and f.replies[0]["thread_ts"] == "ts-0"
+    assert [u["ts"] for u in f.updates] == ["ts-0"] and f.updates[0]["job"] == "summary"
     assert f.state["thread_ts"] == "ts-0" and f.state["last_sha"] == H2
-    assert [w["job"] for w in f.writes] == ["commits"]  # summary never wrote
-    assert f.llm_calls == 0  # the extra summary run exited before any LLM call
+    assert f.state["summarized_sha"] == H2
+    assert sorted(w["job"] for w in f.writes) == ["commits", "summary"]
+    assert f.llm_calls == 1
 
 
-def test_extra_summary_run_is_a_noop_when_a_thread_exists(monkeypatch):
+def test_extra_summary_run_is_a_noop_when_the_head_is_already_summarized(monkeypatch):
+    f = Flow(monkeypatch, [H0, H1], state={"channel": CHANNEL, "thread_ts": "ts-0",
+                                           "last_sha": H0, "summarized_sha": H1})
+    f.run_summary()
+    f.run_summary()
+    assert f.posts == [] and f.updates == [] and f.writes == [] and f.llm_calls == 0
+
+
+def test_thread_without_summarized_sha_is_summarized_once_then_skipped(monkeypatch):
+    """The bug this guards: a thread that exists but was never summarized stayed that way."""
     f = Flow(monkeypatch, [H0, H1], state={"channel": CHANNEL, "thread_ts": "ts-0", "last_sha": H0})
     f.run_summary()
     f.run_summary()
-    assert f.posts == [] and f.writes == [] and f.llm_calls == 0
+    assert f.posts == [] and len(f.updates) == 1 and f.llm_calls == 1
+    assert f.state["summarized_sha"] == H1
 
 
 def test_opened_then_immediate_push_sequence_posts_one_summary_and_one_reply(monkeypatch):
@@ -239,7 +259,8 @@ def test_opened_then_immediate_push_sequence_posts_one_summary_and_one_reply(mon
 
     assert len(f.top_level) == 1 and len(f.replies) == 1
     assert f.state["last_sha"] == H1
-    assert f.llm_calls == 1
+    assert len(f.updates) == 1 and f.state["summarized_sha"] == H1  # root refreshed for H1
+    assert f.llm_calls == 2
 
 
 def test_push_landing_before_the_opened_run_reads_the_head_causes_no_duplicate(monkeypatch):
@@ -250,6 +271,7 @@ def test_push_landing_before_the_opened_run_reads_the_head_causes_no_duplicate(m
 
     assert len(f.top_level) == 1 and f.replies == []
     assert f.state["last_sha"] == H1
+    assert f.updates == [] and f.llm_calls == 1  # already summarized for H1
 
 
 def test_opened_run_replaced_then_two_quick_pushes_still_end_consistent(monkeypatch):

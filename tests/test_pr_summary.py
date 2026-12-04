@@ -47,6 +47,7 @@ class Env:
 
     def __init__(self):
         self.posted = []
+        self.updated = []
         self.state_writes = []
         self.llm_calls = []
         self.pr = make_pr()
@@ -92,7 +93,13 @@ def env(monkeypatch):
     monkeypatch.setattr(github, "list_pr_files", list_pr_files)
     monkeypatch.setattr(github, "set_state", set_state)
     monkeypatch.setattr(llm, "call_json", call_json)
+    def update_message(channel, ts, text, blocks=None, dry_run=False):
+        e.updated.append({"channel": channel, "ts": ts, "text": text, "blocks": blocks,
+                          "dry_run": dry_run})
+        return ts
+
     monkeypatch.setattr(slack, "post_message", post_message)
+    monkeypatch.setattr(slack, "update_message", update_message)
     return e
 
 
@@ -117,7 +124,8 @@ def test_posts_summary_and_saves_state(env):
     assert "장바구니 캐시 전략을 추가했습니다." in text
     assert "조회 성능 개선" in text
 
-    assert env.state_writes == [{"channel": CHANNEL, "thread_ts": "1700.0001", "last_sha": HEAD_SHA}]
+    assert env.state_writes == [{"channel": CHANNEL, "thread_ts": "1700.0001",
+                                 "last_sha": HEAD_SHA, "summarized_sha": HEAD_SHA}]
 
 
 def test_size_is_computed_by_code_including_unreviewable_files(env):
@@ -143,10 +151,12 @@ def test_llm_input_excludes_unreviewable_files(env):
 
 # ---- skip conditions ----------------------------------------------------
 
-def test_existing_thread_prevents_duplicate_post(env):
-    env.state = {"channel": CHANNEL, "thread_ts": "1.5", "last_sha": "old"}
+def test_head_already_summarized_skips_llm_and_slack(env):
+    env.state = {"channel": CHANNEL, "thread_ts": "1.5", "last_sha": "old",
+                 "summarized_sha": HEAD_SHA}
     assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
-    assert env.posted == [] and env.state_writes == [] and env.llm_calls == []
+    assert env.posted == [] and env.updated == []
+    assert env.state_writes == [] and env.llm_calls == []
     assert "list_pr_files" not in env.calls  # exits before doing any work
 
 
@@ -161,6 +171,139 @@ def test_draft_pr_does_nothing(env):
     assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
     assert env.posted == [] and env.state_writes == [] and env.llm_calls == []
     assert env.calls == ["get_pr"]  # not even the state comment is read
+
+
+# ---- existing thread: summarized_sha decides, not the thread ---------------
+
+# Shape of a real chat.update response (ok=true, channel, ts, text, message).
+UPDATE_OK = {"ok": True, "channel": CHANNEL, "ts": "1700.0001", "text": "새 PR #12",
+             "message": {"type": "message", "user": "U0BOT", "ts": "1700.0001", "text": "새 PR #12"}}
+
+
+def thread_state(**extra):
+    return {"channel": CHANNEL, "thread_ts": "1700.0001", "last_sha": "old", **extra}
+
+
+def test_thread_without_summarized_sha_is_summarized_and_root_is_updated(env):
+    """The sandbox bug: fallback root message, then every later run skipped forever."""
+    env.state = thread_state()
+    assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
+
+    assert len(env.llm_calls) == 1
+    assert env.posted == []  # no new root message
+    (upd,) = env.updated
+    assert upd["channel"] == CHANNEL and upd["ts"] == "1700.0001"
+    assert "장바구니 캐시 전략을 추가했습니다." in json.dumps(upd["blocks"], ensure_ascii=False)
+    assert env.state_writes == [{"summarized_sha": HEAD_SHA}]  # thread_ts/channel stay as they were
+
+
+def test_llm_failure_on_existing_thread_shows_fallback_and_records_nothing(env):
+    env.state = thread_state()
+    env.llm_result = llm.LLMError("LLM call failed after 2 attempts")
+    assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
+
+    assert env.posted == []  # never a new message
+    (upd,) = env.updated
+    assert "요약을 생성하지 못해" in json.dumps(upd["blocks"], ensure_ascii=False)
+    assert "파일 2개 · +430 / -105" in json.dumps(upd["blocks"], ensure_ascii=False)
+    assert env.state_writes == []  # summarized_sha stays unset: the next run retries
+
+
+def test_llm_failure_after_an_earlier_good_summary_keeps_that_summary(env):
+    env.state = thread_state(summarized_sha="older")
+    env.llm_result = llm.LLMError("LLM call failed after 2 attempts")
+    assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
+    assert env.posted == [] and env.updated == [] and env.state_writes == []
+
+
+def test_synchronize_with_new_head_resummarizes_and_updates(env):
+    env.state = thread_state(summarized_sha="older-head")
+    assert pr_summary.run(REPO, 12, channel=CHANNEL) == 0
+    assert len(env.llm_calls) == 1 and len(env.updated) == 1 and env.posted == []
+    assert env.state_writes == [{"summarized_sha": HEAD_SHA}]
+
+
+def test_channel_falls_back_to_env_when_state_has_none(env):
+    env.state = {"thread_ts": "1700.0001", "last_sha": "old"}
+    pr_summary.run(REPO, 12, channel="C-FROM-ENV")
+    assert env.updated[0]["channel"] == "C-FROM-ENV"
+
+
+def test_state_channel_wins_over_env(env):
+    env.state = thread_state()
+    pr_summary.run(REPO, 12, channel="C-FROM-ENV")
+    assert env.updated[0]["channel"] == CHANNEL
+
+
+def test_update_dry_run_updates_and_saves_nothing(env, capsys):
+    env.state = thread_state()
+    assert pr_summary.run(REPO, 12, dry_run=True, channel=CHANNEL) == 0
+    assert env.updated[0]["dry_run"] is True and env.posted == []
+    assert env.state_writes == []
+    assert "summarized_sha=" + HEAD_SHA in capsys.readouterr().out
+
+
+def test_state_save_failure_after_update_is_reported(env, monkeypatch, capsys):
+    env.state = thread_state()
+
+    def fail(repo, pr, **kv):
+        raise GitHubError("PATCH ... HTTP 500", status_code=500)
+
+    monkeypatch.setattr(github, "set_state", fail)
+    with pytest.raises(GitHubError):
+        pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert "will update it again" in capsys.readouterr().err
+
+
+def real_slack_flow(monkeypatch, http, state, slack_responses):
+    """Real github + slack clients (only HTTP faked); the LLM is stubbed. Returns the writes."""
+    writes = []
+    comment = {"id": 9, "body": github.build_state_body(state),
+               "user": {"login": "github-actions[bot]"}}
+
+    def handler(call):
+        url, method = call["url"], call["method"]
+        if method == "GET" and url.endswith("/pulls/12"):
+            return FakeResponse(200, make_pr())
+        if method == "GET" and url.endswith("/issues/12/comments"):
+            return FakeResponse(200, [comment])
+        if method == "GET" and url.endswith("/pulls/12/files"):
+            return FakeResponse(200, FILES)
+        if method == "PATCH" and url.endswith("/issues/comments/9"):
+            writes.append(call["json"]["body"])
+            return FakeResponse(200, {"id": 9})
+        if url == "https://slack.com/api/chat.update":
+            return slack_responses.pop(0)
+        raise AssertionError("unexpected call {} {}".format(method, url))
+
+    http.handler = handler
+    monkeypatch.setattr(llm, "call_json", lambda *a, **k: GOOD_LLM)
+    return writes
+
+
+def test_chat_update_through_real_client_sends_expected_payload(monkeypatch, http):
+    writes = real_slack_flow(monkeypatch, http, thread_state(), [FakeResponse(200, UPDATE_OK)])
+    assert pr_summary.run(REPO, 12, channel="C-OTHER") == 0
+
+    (call,) = [c for c in http.calls if "slack.com" in c["url"]]
+    assert call["url"] == "https://slack.com/api/chat.update"
+    assert call["json"]["channel"] == CHANNEL and call["json"]["ts"] == "1700.0001"
+    assert call["json"]["blocks"]  # blocks are always sent: chat.update keeps old ones otherwise
+    assert github.parse_state_body(writes[0])["summarized_sha"] == HEAD_SHA
+
+
+def test_chat_update_failure_leaks_no_token_and_records_nothing(monkeypatch, http, capsys):
+    """message_not_found (root deleted): same rule as a failed post - exit 1, state untouched."""
+    monkeypatch.setenv("SLACK_CHANNEL_ID", CHANNEL)
+    writes = real_slack_flow(monkeypatch, http, thread_state(), [
+        FakeResponse(200, {"ok": False, "error": "message_not_found"})])
+    assert pr_summary.main(["--repo", REPO, "--pr", "12"]) == 1
+
+    out, err = capsys.readouterr()
+    assert "message_not_found" in err and "Traceback" not in err
+    assert writes == []  # summarized_sha not recorded
+    assert_no_secrets(out, err)
+    assert not any(c["url"].endswith("chat.postMessage") for c in http.calls)  # no new message
 
 
 # ---- LLM failures -------------------------------------------------------
@@ -181,6 +324,7 @@ def test_wrongly_typed_llm_output_is_discarded(env, bad):
     assert "무엇이 바뀌었나" not in text
     assert "요약을 생성하지 못해" in text
     assert len(env.state_writes) == 1  # thread is still registered
+    assert "summarized_sha" not in env.state_writes[0]  # so the next run retries
 
 
 def test_llm_error_still_sends_code_computed_message(env):
@@ -190,6 +334,7 @@ def test_llm_error_still_sends_code_computed_message(env):
     assert "파일 2개 · +430 / -105" in message_text(posted)
     assert "무엇이 바뀌었나" not in message_text(posted)
     assert len(env.state_writes) == 1
+    assert "summarized_sha" not in env.state_writes[0]
 
 
 def test_malformed_json_through_real_llm_client_is_discarded(env, http, monkeypatch):
