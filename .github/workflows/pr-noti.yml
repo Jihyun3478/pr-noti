@@ -86,5 +86,26 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_MODEL: ${{ vars.LLM_MODEL }}
 
-  # Jobs below are added by later tasks, using the same steps as `summary`:
-  #   ai-review: action opened/ready_for_review && !draft     (tools.ai_review)
+  ai-review:
+    # New (or newly ready) non-draft PR -> up to 5 P1 review comments (event=COMMENT only).
+    # tools.ai_review skips by itself: skip-ai label, non-member author, already reviewed.
+    # Needs pull-requests: write (workflow-level permissions) to create the review.
+    if: >-
+      (github.event.action == 'opened' || github.event.action == 'ready_for_review')
+      && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Post AI review
+        run: python -m tools.ai_review --repo "$REPO" --pr "$PR_NUMBER"
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}

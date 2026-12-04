@@ -47,9 +47,9 @@ def jobs_started(action, draft=False):
 
 
 @pytest.mark.parametrize("action,draft,expected", [
-    ("opened", False, {"summary"}),
+    ("opened", False, {"summary", "ai-review"}),
     ("opened", True, set()),
-    ("ready_for_review", False, {"summary"}),
+    ("ready_for_review", False, {"summary", "ai-review"}),
     ("synchronize", False, {"summary", "commits"}),  # both start together
     ("synchronize", True, set()),
     ("review_requested", False, {"followup"}),

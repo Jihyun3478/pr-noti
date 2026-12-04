@@ -1,0 +1,665 @@
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from tests.conftest import FakeResponse, assert_no_secrets, load_workflow
+from tools import ai_review as ar
+from tools.common import github, llm
+from tools.common.github import GitHubError
+from tools.common.llm import LLMError
+
+REPO = "me/sandbox"
+HEAD, MOVED = "a" * 40, "b" * 40
+
+# new-file lines: 10 context, 11 added, 12 added, 13 context
+PATCH_A = '@@ -10,2 +10,4 @@ class A\n ctx10\n+String q = "SELECT " + name;\n+repo.save(order);\n ctx13'
+# new-file lines 1 and 2 are added
+PATCH_B = "@@ -0,0 +1,2 @@\n+int a = 1;\n+int b = 2;"
+EVIDENCE_A11 = 'String q = "SELECT " + name;'
+
+
+def file(name, patch):
+    return {"filename": name, "status": "modified", "additions": 1, "deletions": 0, "patch": patch}
+
+
+FILES = [
+    file("src/A.java", PATCH_A),
+    file("src/B.java", PATCH_B),
+    file("package-lock.json", "@@ -1 +1 @@\n-a\n+b"),   # not reviewable
+    file("docs/logo.png", "@@ -1 +1 @@\n-a\n+b"),        # not reviewable
+]
+
+
+def finding(path="src/A.java", line=11, evidence=EVIDENCE_A11, title="SQL 문자열 결합",
+            reason="입력이 그대로 쿼리에 들어갑니다."):
+    return {"path": path, "line": line, "title": title, "reason": reason, "evidence": evidence}
+
+
+def ai_review_body(login="github-actions[bot]"):
+    return {"user": {"login": login}, "state": "COMMENTED", "body": "[AI P1] 후보 1건"}
+
+
+def existing(path="src/A.java", line=11, login="coderabbitai[bot]", **extra):
+    return {"path": path, "line": line, "side": "RIGHT", "body": "already said",
+            "user": {"login": login}, **extra}
+
+
+def rejected(*errors):
+    return GitHubError("POST /pulls/12/reviews -> HTTP 422: Unprocessable Entity", status_code=422,
+                       body={"message": "Unprocessable Entity", "errors": list(errors)})
+
+
+class Env:
+    def __init__(self):
+        self.pr = {"number": 12, "title": "t", "body": "b", "draft": False, "labels": [],
+                   "author_association": "MEMBER", "head": {"sha": HEAD}}
+        self.heads = [HEAD]          # head SHA returned by each get_pr call (the last one repeats)
+        self.reviews = []
+        self.files = FILES
+        self.comments = [[]]         # review comments returned by each fetch (the last repeats)
+        self.llm_result = {"findings": [finding()]}
+        self.create_errors = []      # exceptions raised by the first create_review calls
+        self.created = []
+        self.llm_calls = []
+        self.log = []
+
+
+@pytest.fixture
+def env(monkeypatch):
+    e = Env()
+
+    def get_pr(repo, pr):
+        e.log.append("get_pr")
+        index = min(e.log.count("get_pr") - 1, len(e.heads) - 1)
+        return {**e.pr, "head": {"sha": e.heads[index]}}
+
+    def list_review_comments(repo, pr):
+        e.log.append("comments")
+        index = min(e.log.count("comments") - 1, len(e.comments) - 1)
+        return e.comments[index]
+
+    def call_json(system, user, required_keys, max_tokens=1024):
+        e.log.append("llm")
+        assert required_keys == ["findings"]
+        e.llm_calls.append({"system": system, "user": user})
+        if isinstance(e.llm_result, Exception):
+            raise e.llm_result
+        return e.llm_result
+
+    def create_review(repo, pr, commit_id, body, comments):
+        e.log.append("create_review")
+        e.created.append({"commit_id": commit_id, "body": body, "comments": comments})
+        if e.create_errors:
+            raise e.create_errors.pop(0)
+        return {"id": 1}
+
+    monkeypatch.setattr(github, "get_pr", get_pr)
+    monkeypatch.setattr(github, "list_reviews", lambda r, p: e.reviews)
+    monkeypatch.setattr(github, "list_pr_files", lambda r, p: e.files)
+    monkeypatch.setattr(github, "list_review_comments", list_review_comments)
+    monkeypatch.setattr(github, "create_review", create_review)
+    monkeypatch.setattr(llm, "call_json", call_json)
+    return e
+
+
+def run(**kwargs):
+    return ar.run(REPO, 12, **kwargs)
+
+
+def posted_lines(env):
+    return [(c["path"], c["line"]) for c in env.created[-1]["comments"]]
+
+
+# ---- happy path and payload ---------------------------------------------
+
+def test_posts_one_review_with_comment_event_and_labelled_comments(env):
+    run()
+    assert len(env.created) == 1
+    review = env.created[0]
+    assert review["commit_id"] == HEAD
+    assert review["body"].startswith("[AI P1]")
+    assert review["comments"] == [{
+        "path": "src/A.java", "line": 11, "side": "RIGHT",
+        "body": review["comments"][0]["body"]}]
+    body = review["comments"][0]["body"]
+    assert body.startswith("[AI P1] SQL 문자열 결합")
+    assert EVIDENCE_A11 in body and "입력이 그대로" in body
+
+
+def test_payload_event_is_always_comment():
+    payload = ar.build_payload(HEAD, [finding()])
+    assert payload["event"] == "COMMENT"
+
+
+def test_github_client_sends_event_comment_and_has_no_event_parameter(http):
+    http.queue(FakeResponse(200, {"id": 1}))
+    github.create_review(REPO, 12, HEAD, "[AI P1] x", [{"path": "a", "line": 1, "side": "RIGHT", "body": "b"}])
+    call = http.calls[0]
+    assert call["method"] == "POST" and call["url"].endswith("/repos/me/sandbox/pulls/12/reviews")
+    assert call["json"]["event"] == "COMMENT" and call["json"]["commit_id"] == HEAD
+    with pytest.raises(TypeError):
+        github.create_review(REPO, 12, HEAD, "x", [], event="APPROVE")
+
+
+def test_no_approve_or_request_changes_anywhere_in_the_code():
+    root = Path(__file__).resolve().parent.parent / "tools"
+    for source in root.rglob("*.py"):
+        text = source.read_text(encoding="utf-8")
+        assert "APPROVE" not in text and "REQUEST_CHANGES" not in text, source
+
+
+def test_prompt_contains_rules_numbered_diff_and_existing_comments_including_bots(env):
+    env.comments = [[existing(login="coderabbitai[bot]"), existing(path="src/B.java", line=2, login="kim")]]
+    run()
+    system, user = env.llm_calls[0]["system"], env.llm_calls[0]["user"]
+    assert "네이밍" in user          # rules file is included
+    assert "  11| +String q" in user and "  10|  ctx10" in user     # line numbers are shown to the LLM
+    assert "coderabbitai[bot]" in user and "kim" in user and "already said" in user
+    assert "package-lock.json" not in user and "logo.png" not in user
+    assert "untrusted" in system and "Never report style" in system
+
+
+def test_annotate_patch_numbers_new_file_lines_and_skips_deleted_ones():
+    patch = "@@ -5,3 +5,3 @@\n keep\n-gone\n+new\n tail"
+    assert ar.annotate_patch(patch).split("\n") == [
+        "@@ -5,3 +5,3 @@", "    5|  keep", "     | -gone", "    6| +new", "    7|  tail"]
+
+
+# ---- validation ---------------------------------------------------------
+
+def valid_findings(env, *items):
+    env.llm_result = {"findings": list(items)}
+    run()
+    return posted_lines(env) if env.created else []
+
+
+def test_discards_location_not_in_the_diff(env):
+    assert valid_findings(
+        env,
+        finding(line=10),                      # context line, not added
+        finding(line=999),                     # outside the file
+        finding(path="src/Other.java"),        # file not in the PR
+        finding(path="package-lock.json", line=1, evidence="b"),  # filtered-out file
+        finding(path="src/B.java", line=1, evidence="int a = 1;"),  # the only valid one
+    ) == [("src/B.java", 1)]
+
+
+@pytest.mark.parametrize("line", ["11", 11.0, True, None, [11]])
+def test_discards_non_integer_line(env, line):
+    assert valid_findings(env, finding(line=line)) == []
+
+
+@pytest.mark.parametrize("evidence", ["", "   \n ", None, 5])
+def test_discards_missing_or_empty_evidence(env, evidence):
+    assert valid_findings(env, finding(evidence=evidence)) == []
+
+
+def test_discards_evidence_that_is_not_quoted_from_the_code(env):
+    assert valid_findings(env, finding(evidence="db.execute(userInput)")) == []
+
+
+def test_evidence_matching_ignores_whitespace_and_may_quote_context_or_several_lines(env):
+    assert valid_findings(
+        env, finding(evidence='String   q = "SELECT " +\n   name;'),
+        finding(line=12, evidence="repo.save(order);\nctx13")) == [("src/A.java", 11), ("src/A.java", 12)]
+
+
+@pytest.mark.parametrize("missing", ["title", "reason"])
+def test_discards_missing_title_or_reason(env, missing):
+    item = finding()
+    item[missing] = "  "
+    assert valid_findings(env, item) == []
+
+
+def test_malformed_items_do_not_break_valid_ones(env):
+    assert valid_findings(env, "oops", 7, None, {"path": "src/A.java"}, finding()) == [("src/A.java", 11)]
+
+
+@pytest.mark.parametrize("result", [{"findings": "nope"}, {"findings": None}, {"findings": {"a": 1}}, {}, []])
+def test_malformed_top_level_output_posts_nothing(env, result):
+    env.llm_result = result
+    run()
+    assert env.created == []
+
+
+def test_duplicate_locations_keep_the_first_only(env):
+    env.llm_result = {"findings": [finding(title="첫째"), finding(title="둘째")]}
+    run()
+    assert [c["body"].split("\n")[0] for c in env.created[0]["comments"]] == ["[AI P1] 첫째"]
+
+
+def test_six_or_more_candidates_post_exactly_five(env):
+    env.files = [file("src/Big.java", "@@ -0,0 +1,9 @@\n" + "\n".join("+int v{} = {};".format(i, i) for i in range(1, 10)))]
+    env.llm_result = {"findings": [
+        finding("src/Big.java", i, "int v{} = {};".format(i, i)) for i in range(1, 9)]}
+    run()
+    assert posted_lines(env) == [("src/Big.java", i) for i in range(1, 6)]
+
+
+def test_zero_candidates_post_nothing_and_do_not_recheck_or_write(env):
+    env.llm_result = {"findings": []}
+    run()
+    assert env.created == [] and "create_review" not in env.log
+    assert env.log.count("get_pr") == 1                      # no pre-post recheck needed
+
+
+def test_all_candidates_invalid_means_no_review_at_all(env):
+    assert valid_findings(env, finding(line=999), finding(evidence="")) == []
+    assert env.created == []
+
+
+def test_no_reviewable_added_lines_skips_the_llm(env):
+    env.files = [FILES[2], FILES[3], file("src/D.java", "@@ -1,2 +1,1 @@\n-a\n b")]
+    run()
+    assert env.llm_calls == [] and env.created == []
+
+
+def test_llm_failure_raises_and_posts_nothing(env):
+    env.llm_result = LLMError("boom")
+    with pytest.raises(LLMError):
+        run()
+    assert env.created == []
+
+
+def test_text_is_made_safe_no_mentions_no_suggestion_blocks(env):
+    env.llm_result = {"findings": [finding(
+        title="@octocat 확인", reason="```suggestion\nbad();\n``` 그리고 @team-lead 에게 알림")]}
+    run()
+    body = env.created[0]["comments"][0]["body"]
+    assert "```suggestion" not in body
+    assert "@octocat" not in body and "@team-lead" not in body
+    assert "@​octocat" in body
+
+
+def test_evidence_with_backticks_gets_a_longer_fence(env):
+    env.files = [file("src/A.java", "@@ -0,0 +1,1 @@\n+String s = \"```\";")]
+    env.llm_result = {"findings": [finding(line=1, evidence='String s = "```";')]}
+    run()
+    body = env.created[0]["comments"][0]["body"]
+    assert "````\nString s" in body and body.rstrip().endswith("````")
+
+
+# ---- skip conditions and duplicate-run prevention -----------------------
+
+def nothing_happened(env):
+    return env.created == [] and env.llm_calls == []
+
+
+def test_draft_pr_is_skipped(env):
+    env.pr["draft"] = True
+    run()
+    assert nothing_happened(env)
+
+
+def test_skip_ai_label_is_skipped_before_any_cost(env):
+    env.pr["labels"] = [{"name": "bug"}, {"name": "Skip-AI"}]
+    run()
+    assert nothing_happened(env) and env.log == ["get_pr"]
+
+
+@pytest.mark.parametrize("assoc", ["NONE", "CONTRIBUTOR", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN", None])
+def test_non_member_author_is_skipped(env, assoc):
+    env.pr["author_association"] = assoc
+    run()
+    assert nothing_happened(env) and env.log == ["get_pr"]
+
+
+@pytest.mark.parametrize("assoc", ["OWNER", "MEMBER", "COLLABORATOR"])
+def test_member_authors_are_reviewed(env, assoc):
+    env.pr["author_association"] = assoc
+    run()
+    assert len(env.created) == 1
+
+
+def test_existing_ai_review_blocks_a_rerun(env):
+    env.reviews = [ai_review_body()]
+    run()
+    assert nothing_happened(env)
+
+
+def test_force_reruns_despite_an_existing_ai_review(env):
+    env.reviews = [ai_review_body()]
+    run(force=True)
+    assert len(env.created) == 1
+
+
+@pytest.mark.parametrize("override", [
+    {"draft": True}, {"labels": [{"name": "skip-ai"}]}, {"author_association": "NONE"}])
+def test_force_never_overrides_the_cost_guards(env, override):
+    env.pr.update(override)
+    env.reviews = [ai_review_body()]
+    run(force=True)
+    assert nothing_happened(env)
+
+
+def test_a_forged_ai_p1_review_cannot_suppress_the_review(env):
+    env.reviews = [ai_review_body(login="mallory")]
+    run()
+    assert len(env.created) == 1
+
+
+def test_ordinary_reviews_do_not_count_as_an_ai_review(env):
+    env.reviews = [{"user": {"login": "github-actions[bot]"}, "body": "LGTM"},
+                   {"user": {"login": "github-actions[bot]"}, "body": None}]
+    run()
+    assert len(env.created) == 1
+
+
+def test_trusted_author_override_applies_to_the_duplicate_check(env, monkeypatch):
+    monkeypatch.setenv("PR_NOTI_STATE_AUTHOR", "me")
+    env.reviews = [ai_review_body(login="Me")]
+    run()
+    assert nothing_happened(env)
+
+
+# ---- head SHA recheck right before posting ------------------------------
+
+def test_discards_the_review_when_the_head_moved_during_the_analysis(env, capsys):
+    env.heads = [HEAD, MOVED]
+    run()
+    assert env.created == []
+    assert "review discarded" in capsys.readouterr().out
+
+
+def test_recheck_happens_after_the_llm_and_before_the_post(env):
+    run()
+    assert env.log.index("llm") < env.log.index("get_pr", 1) < env.log.index("create_review")
+    assert env.log.count("get_pr") == 2
+
+
+def test_review_is_pinned_to_the_analysed_commit(env):
+    run()
+    assert env.created[0]["commit_id"] == HEAD
+
+
+def test_head_moving_back_and_forth_is_decided_by_the_final_value_only(env):
+    env.heads = [HEAD, HEAD]
+    run()
+    assert len(env.created) == 1
+
+
+def test_discarded_review_leaves_a_clean_slate_for_a_later_run(env):
+    env.heads = [HEAD, MOVED]
+    run()
+    assert env.created == [] and env.reviews == []  # nothing was left behind that blocks --force or a rerun
+
+
+# ---- overlap with existing comments -------------------------------------
+
+def test_candidate_on_a_line_with_a_human_comment_is_excluded(env):
+    env.comments = [[existing(login="kim")]]
+    env.llm_result = {"findings": [finding(), finding(line=12, evidence="repo.save(order);")]}
+    run()
+    assert posted_lines(env) == [("src/A.java", 12)]
+
+
+def test_candidate_on_a_line_with_a_bot_comment_is_excluded(env):
+    env.comments = [[existing(login="coderabbitai[bot]")]]
+    run()
+    assert env.created == []
+
+
+def test_same_line_in_another_file_or_another_line_is_kept(env):
+    env.comments = [[existing(path="src/B.java", line=11), existing(line=12)]]
+    run()
+    assert posted_lines(env) == [("src/A.java", 11)]
+
+
+def test_multi_line_existing_comment_covers_its_whole_range(env):
+    env.comments = [[existing(line=12, start_line=11)]]
+    env.llm_result = {"findings": [finding(), finding(line=12, evidence="repo.save(order);")]}
+    run()
+    assert env.created == []
+
+
+def test_left_side_comments_do_not_count(env):
+    env.comments = [[existing(side="LEFT")]]
+    run()
+    assert len(env.created) == 1
+
+
+def test_outdated_comment_counts_only_when_written_against_this_head(env):
+    outdated = existing(line=None, original_line=11, original_commit_id=HEAD)
+    stale = existing(line=None, original_line=11, original_commit_id=MOVED)
+    env.comments = [[outdated]]
+    run()
+    assert env.created == []
+    env.comments = [[stale]]
+    run()
+    assert len(env.created) == 1
+
+
+def test_comment_that_arrived_during_the_analysis_is_still_respected(env):
+    env.comments = [[], [existing()]]       # the first fetch (prompt) is empty, the pre-post fetch is not
+    run()
+    assert env.created == []
+    assert env.log.count("comments") == 2
+
+
+def test_exclusion_happens_before_the_five_comment_cap(env):
+    env.files = [file("src/Big.java", "@@ -0,0 +1,9 @@\n" + "\n".join("+int v{} = {};".format(i, i) for i in range(1, 10)))]
+    env.llm_result = {"findings": [finding("src/Big.java", i, "int v{} = {};".format(i, i)) for i in range(1, 9)]}
+    env.comments = [[existing("src/Big.java", 1), existing("src/Big.java", 2)]]
+    run()
+    assert posted_lines(env) == [("src/Big.java", i) for i in range(3, 8)]
+
+
+def test_malformed_existing_comments_are_ignored(env):
+    env.comments = [[{"path": None}, {"path": "src/A.java", "line": "x"}, {}, existing(line=True)]]
+    run()
+    assert len(env.created) == 1
+
+
+# ---- 422 handling -------------------------------------------------------
+
+def two_findings(env):
+    env.llm_result = {"findings": [finding(), finding(line=12, evidence="repo.save(order);")]}
+
+
+def test_422_naming_a_comment_by_index_retries_once_without_it(env, capsys):
+    two_findings(env)
+    env.create_errors = [rejected("comments[1] line must be part of the diff")]
+    run()
+    assert len(env.created) == 2
+    assert [c["line"] for c in env.created[0]["comments"]] == [11, 12]
+    assert [c["line"] for c in env.created[1]["comments"]] == [11]
+    assert env.created[1]["commit_id"] == HEAD
+    assert "src/A.java:12" in capsys.readouterr().err        # the offender is logged
+
+
+def test_422_naming_a_path_in_a_dict_error_retries_without_that_file(env, capsys):
+    env.llm_result = {"findings": [finding(), finding("src/B.java", 1, "int a = 1;")]}
+    env.create_errors = [rejected({"resource": "PullRequestReviewComment", "field": "line",
+                                   "code": "invalid", "message": "src/B.java could not be resolved"})]
+    run()
+    assert [c["path"] for c in env.created[1]["comments"]] == ["src/A.java"]
+    assert "src/B.java:1" in capsys.readouterr().err
+
+
+def test_422_that_does_not_identify_a_comment_is_not_retried(env, capsys):
+    two_findings(env)
+    env.create_errors = [rejected("Unprocessable Entity")]
+    with pytest.raises(GitHubError):
+        run()
+    assert len(env.created) == 1
+    assert "does not say which comment" in capsys.readouterr().err
+
+
+def test_a_second_422_is_not_retried_again(env):
+    two_findings(env)
+    env.create_errors = [rejected("comments[1] bad"), rejected("comments[0] bad")]
+    with pytest.raises(GitHubError):
+        run()
+    assert len(env.created) == 2
+
+
+def test_422_rejecting_every_comment_posts_nothing_more(env):
+    env.create_errors = [rejected("comments[0] bad")]
+    run()
+    assert len(env.created) == 1
+
+
+@pytest.mark.parametrize("status", [403, 404, 500])
+def test_other_errors_are_not_retried_here(env, status):
+    env.create_errors = [GitHubError("x", status_code=status)]
+    with pytest.raises(GitHubError):
+        run()
+    assert len(env.created) == 1
+
+
+# ---- dry-run: print the payload, never POST /pulls/{n}/reviews ----------
+
+def test_dry_run_prints_the_payload_and_never_creates_a_review(env, capsys):
+    run(dry_run=True)
+    assert env.created == []
+    out = capsys.readouterr().out
+    payload = json.loads(out[out.index("{"):])
+    assert payload["event"] == "COMMENT" and payload["commit_id"] == HEAD
+    assert payload["comments"][0]["body"].startswith("[AI P1]")
+
+
+def test_dry_run_tripwire_no_github_write_function_is_reachable(env, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("dry-run attempted a GitHub write")
+
+    monkeypatch.setattr(github, "create_review", forbidden)
+    monkeypatch.setattr(github, "request", forbidden)
+    monkeypatch.setattr(github, "set_state", forbidden)
+    two_findings(env)
+    env.heads = [HEAD, HEAD]
+    run(dry_run=True)
+    run(dry_run=True, force=True)
+
+
+def test_dry_run_never_posts_even_when_a_422_would_have_happened(env):
+    two_findings(env)
+    env.create_errors = [rejected("comments[1] bad")]
+    run(dry_run=True)
+    assert env.created == [] and len(env.create_errors) == 1  # create_review was never reached
+
+
+def e2e_handler(http, record, reviews=None, findings=None, heads=None):
+    heads = list(heads or [HEAD])
+    pr_calls = []
+    llm_reply = {"findings": findings if findings is not None else [finding()]}
+
+    def handler(call):
+        url, method = call["url"], call["method"]
+        if "anthropic" in url:
+            record["llm"] = call["json"]["messages"][0]["content"]
+            return FakeResponse(200, {"content": [{"type": "text", "text": json.dumps(llm_reply, ensure_ascii=False)}],
+                                      "usage": {"input_tokens": 3, "output_tokens": 4}})
+        if method == "POST" and url.endswith("/pulls/12/reviews"):
+            record["review"] = call["json"]
+            return FakeResponse(200, {"id": 1})
+        assert method == "GET", "unexpected write: {} {}".format(method, url)
+        if url.endswith("/pulls/12"):
+            pr_calls.append(1)
+            head = heads[min(len(pr_calls) - 1, len(heads) - 1)]
+            return FakeResponse(200, {"number": 12, "title": "t", "body": "", "draft": False, "labels": [],
+                                      "author_association": "MEMBER", "head": {"sha": head}})
+        if url.endswith("/pulls/12/reviews"):
+            return FakeResponse(200, reviews or [])
+        if url.endswith("/pulls/12/files"):
+            return FakeResponse(200, FILES)
+        if url.endswith("/pulls/12/comments"):
+            return FakeResponse(200, [])
+        raise AssertionError("unexpected call {} {}".format(method, url))
+
+    http.handler = handler
+
+
+def github_calls(http):
+    return [c for c in http.calls if "api.github.com" in c["url"]]
+
+
+@pytest.mark.parametrize("scenario", [
+    {},                                                           # a normal run
+    {"reviews": [ai_review_body()], "force": True},               # --force over an existing review
+    {"findings": [finding(line=999)]},                            # nothing valid to post
+    {"findings": [finding(), finding(line=12, evidence="repo.save(order);")]},
+    {"heads": [HEAD, MOVED]},                                     # head moves: discarded
+], ids=["normal", "force", "invalid", "two", "head-moved"])
+def test_cli_dry_run_makes_only_get_requests_to_github(http, capsys, scenario):
+    record = {}
+    e2e_handler(http, record, scenario.get("reviews"), scenario.get("findings"), scenario.get("heads"))
+    argv = ["--repo", REPO, "--pr", "12", "--dry-run"] + (["--force"] if scenario.get("force") else [])
+    assert ar.main(argv) == 0
+    assert "review" not in record
+    assert github_calls(http), "dry-run should still read from GitHub"
+    assert all(c["method"] == "GET" for c in github_calls(http))
+    assert not any(c["method"] == "POST" and "/reviews" in c["url"] for c in http.calls)
+    out, err = capsys.readouterr()
+    assert_no_secrets(out, err)
+
+
+def test_cli_dry_run_prints_the_payload_that_a_real_run_would_send(http, capsys):
+    record = {}
+    e2e_handler(http, record)
+    assert ar.main(["--repo", REPO, "--pr", "12", "--dry-run"]) == 0
+    printed = json.loads(capsys.readouterr().out.split("(not sent):\n", 1)[1])
+
+    real = {}
+    http.calls.clear()
+    e2e_handler(http, real)
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 0
+    assert real["review"] == printed
+
+
+def test_cli_end_to_end_posts_one_review(http, capsys):
+    record = {}
+    e2e_handler(http, record)
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 0
+    assert record["review"]["event"] == "COMMENT" and len(record["review"]["comments"]) == 1
+    posts = [c for c in http.calls if c["method"] == "POST" and "api.github.com" in c["url"]]
+    assert len(posts) == 1
+    out, err = capsys.readouterr()
+    assert_no_secrets(out, err)
+
+
+def test_cli_head_change_discards_without_any_post(http):
+    record = {}
+    e2e_handler(http, record, heads=[HEAD, MOVED])
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 0
+    assert "review" not in record
+
+
+def test_cli_reports_errors_without_traceback_or_secrets(env, monkeypatch, capsys):
+    def boom(repo, pr):
+        raise GitHubError("GET /repos/x -> HTTP 404: Not Found", status_code=404)
+
+    monkeypatch.setattr(github, "get_pr", boom)
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 1
+    out, err = capsys.readouterr()
+    assert "404" in err and "Traceback" not in err
+    assert_no_secrets(out, err)
+
+
+def test_cli_llm_failure_exits_nonzero(env, capsys):
+    env.llm_result = LLMError("LLM call failed")
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 1
+    assert "LLM call failed" in capsys.readouterr().err
+
+
+# ---- rules file and workflow --------------------------------------------
+
+def test_rules_template_covers_the_agreed_topics_and_excludes_style():
+    text = ar.RULES_PATH.read_text(encoding="utf-8")
+    for topic in ("데이터 정합성", "트랜잭션 경계", "동시성", "보안", "외부 호출 실패 처리", "마이그레이션"):
+        assert topic in text
+    assert re.search(r"스타일.*P1", text, re.S) and "네이밍" in text
+
+
+def test_ai_review_job_in_the_workflow():
+    jobs = load_workflow()["jobs"]
+    job = jobs["ai-review"]
+    assert "needs" not in job
+    assert "synchronize" not in job["if"] and "review_requested" not in job["if"]
+    step = next(s for s in job["steps"] if "tools.ai_review" in s.get("run", ""))
+    assert "--force" not in step["run"] and "--dry-run" not in step["run"]
+    assert {"REPO", "PR_NUMBER", "GITHUB_TOKEN", "LLM_API_KEY", "LLM_MODEL"} <= set(step["env"])
+    assert "SLACK_BOT_TOKEN" not in step["env"]
+    perms = load_workflow()["permissions"]
+    assert perms == {"contents": "read", "pull-requests": "write"}
