@@ -674,6 +674,12 @@ def test_unknown_skip_reason_is_shown_as_is():
     assert "new_reason 1" in wm.usage_lines(usage)[2]
 
 
+def test_no_reviewable_diff_has_a_korean_label():
+    usage = wm.aggregate_usage([{"x": u(skipped=2, skip_reasons={"no_reviewable_diff": 2})}])
+    line = wm.usage_lines(usage)[2]
+    assert "리뷰할 diff 없음 2" in line and "no_reviewable_diff" not in line
+
+
 def test_message_contains_the_usage_lines(monkeypatch):
     metrics = {**full_metrics(), "usage": wm.aggregate_usage(
         [{"pr_summary": u(calls=1, input_tokens=900, output_tokens=90, skipped=1,

@@ -1288,3 +1288,166 @@ def test_the_tokens_of_a_failed_run_are_still_counted_without_a_head(http, capsy
     code, record, out, err = cut_run(http, "not json", capsys, stop_reason="end_turn")
     (_, _, body), = record["usage_writes"]
     assert '"calls":1' in body and '"input_tokens":3' in body and "head_sha" not in body
+
+
+# ---- extra exclusions from config/llm.yml (diff_exclude_extra_globs) ------------------
+
+def config_file(monkeypatch, tmp_path, text):
+    path = tmp_path / "llm.yml"
+    path.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(settings, "CONFIG_PATH", path)
+
+
+SQL_PATCH = "@@ -0,0 +1,2 @@\n+SQL_REVIEW_MARKER_1\n+SQL_REVIEW_MARKER_2"
+
+
+def test_extra_excluded_files_are_not_in_the_review_prompt_or_the_validation(env, monkeypatch, tmp_path, capsys):
+    config_file(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['db/*']\n")
+    env.files = FILES + [file("db/V1.sql", SQL_PATCH)]
+    env.llm_result = {"findings": [
+        finding(),
+        finding(path="db/V1.sql", line=1, evidence="SQL_REVIEW_MARKER_1")]}   # the model "saw" nothing of it
+    run()
+    assert "SQL_REVIEW_MARKER" not in env.llm_calls[0]["user"]
+    assert [c["path"] for c in env.created[0]["comments"]] == ["src/A.java"]     # never commentable either
+    err = capsys.readouterr().err
+    assert "[ai_review] excluded 3 of 5 file(s) from LLM input (extra=1, image=1, lockfile=1)" in err
+    assert "db/V1" not in err and "candidates=2 valid=1 posted=1 (dropped: invalid=1" in err
+
+
+def test_without_the_key_the_same_file_is_reviewed(env):
+    env.files = FILES + [file("db/V1.sql", SQL_PATCH)]
+    env.llm_result = {"findings": [finding(path="db/V1.sql", line=1, evidence="SQL_REVIEW_MARKER_1")]}
+    run()
+    assert "SQL_REVIEW_MARKER_1" in env.llm_calls[0]["user"]
+    assert [c["path"] for c in env.created[0]["comments"]] == ["db/V1.sql"]
+
+
+def test_a_bad_extra_glob_setting_is_ignored_with_a_warning_in_ai_review(env, monkeypatch, tmp_path, capsys):
+    config_file(monkeypatch, tmp_path, "diff_exclude_extra_globs: [1, 2]\n")
+    env.files = FILES + [file("db/V1.sql", SQL_PATCH)]
+    env.llm_result = {"findings": []}
+    run()
+    assert "SQL_REVIEW_MARKER_1" in env.llm_calls[0]["user"]
+    assert "diff_exclude_extra_globs must be a list" in capsys.readouterr().err
+
+
+def test_a_pr_of_docs_and_extra_excluded_files_only_is_skipped(env, monkeypatch, tmp_path):
+    config_file(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['db/*']\n")
+    env.files = [file("README.md", "@@ -1 +1,2 @@\n a\n+b"), file("db/V1.sql", SQL_PATCH)]
+    run()
+    assert nothing_happened(env) and skipped() == ["docs_config_only"]
+
+
+# ---- skip exemptions from config/llm.yml (skip_exempt_globs) --------------------------
+
+YAML_PATCH = "@@ -1,2 +1,3 @@\n a\n+SERVER_PORT_9090_MARKER\n b"
+
+
+def yaml_only(env):
+    env.files = [file("src/main/resources/application.yaml", YAML_PATCH)]
+
+
+def test_application_yaml_only_pr_is_skipped_by_default(env, capsys):
+    yaml_only(env)
+    run()
+    assert nothing_happened(env) and skipped() == ["docs_config_only"]
+    assert "application.yaml" not in capsys.readouterr().err
+
+
+def test_application_yaml_only_pr_is_reviewed_when_exempted(env, monkeypatch, tmp_path):
+    config_file(monkeypatch, tmp_path, "skip_exempt_globs: ['*application*.yaml']\n")
+    yaml_only(env)
+    env.llm_result = {"findings": []}
+    run()
+    assert len(env.llm_calls) == 1 and "SERVER_PORT_9090_MARKER" in env.llm_calls[0]["user"]
+    assert skipped() == []
+
+
+def test_a_bad_exemption_setting_warns_and_the_default_skip_applies_in_ai_review(env, monkeypatch, tmp_path, capsys):
+    config_file(monkeypatch, tmp_path, "skip_exempt_globs: 5\n")
+    yaml_only(env)
+    run()
+    assert nothing_happened(env)
+    assert "skip_exempt_globs must be a list of non-empty strings; ignoring it" in capsys.readouterr().err
+
+
+def test_an_exempt_file_is_not_excluded_from_the_prompt_just_because_of_its_name(env, monkeypatch, tmp_path):
+    """skip_exempt only decides about skipping; it never adds a file to the exclusions."""
+    config_file(monkeypatch, tmp_path, "skip_exempt_globs: ['*application*.yaml']\n")
+    env.files = FILES + [file("src/main/resources/application.yaml", YAML_PATCH)]
+    env.llm_result = {"findings": []}
+    run()
+    assert "SERVER_PORT_9090_MARKER" in env.llm_calls[0]["user"]
+
+
+# ---- no diff left after the exclusions: no LLM call -----------------------------------
+
+def p_file(name):
+    return file(name, "@@ -1,2 +1,3 @@\n a\n+AI_MARKER\n b")
+
+
+AI_NO_DIFF_CASES = [
+    ("builtin-excluded-only", [p_file("yarn.lock"), p_file("logo.png")], ""),
+    ("extra-excluded-only", [p_file("db/V1.sql"), p_file("legacy/a.py")],
+     "diff_exclude_extra_globs: ['db/*', 'legacy/*']\n"),
+    ("exempt-and-extra-excluded", [p_file("src/main/resources/application.yaml")],
+     "skip_exempt_globs: ['*application*.yaml']\ndiff_exclude_extra_globs: ['*application*.yaml']\n"),
+    ("mixed-builtin-and-extra", [p_file("yarn.lock"), p_file("db/V1.sql")],
+     "diff_exclude_extra_globs: ['db/*']\n"),
+]
+
+
+@pytest.mark.parametrize("case", AI_NO_DIFF_CASES, ids=[c[0] for c in AI_NO_DIFF_CASES])
+def test_no_llm_call_when_every_file_is_excluded(env, monkeypatch, tmp_path, case):
+    _, files, config = case
+    config_file(monkeypatch, tmp_path, config)
+    env.files = files
+    run()
+    assert nothing_happened(env) and env.log == ["get_pr", "comments"][:1] + env.log[1:]
+    assert skipped() == ["no_reviewable_diff"]
+
+
+def test_files_that_remain_but_have_no_added_line_keep_their_own_reason(env):
+    env.files = [file("src/D.java", "@@ -1,2 +1,1 @@\n-a\n b")]      # a deletion-only change
+    run()
+    assert nothing_happened(env) and skipped() == ["no_reviewable_lines"]
+
+
+def test_the_no_diff_skip_logs_counts_only(env, monkeypatch, tmp_path, capsys):
+    config_file(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['secretdir/*']\n")
+    env.files = [p_file("secretdir/Hidden.java"), p_file("yarn.lock")]
+    run()
+    out, err = capsys.readouterr()
+    assert "[ai_review] LLM call skipped: no_reviewable_diff" in err
+    assert err.count("excluded 2 of 2 file(s) from LLM input (extra=1, lockfile=1)") == 1
+    for text in (out, err):
+        assert "secretdir" not in text and "Hidden" not in text and "yarn.lock" not in text
+
+
+def test_nothing_is_written_when_no_diff_is_left(env, monkeypatch, tmp_path):
+    config_file(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['db/*']\n")
+    env.files = [p_file("db/V1.sql")]
+    run()
+    assert env.created == [] and env.llm_calls == [] and "llm" not in env.log
+
+
+def test_the_no_diff_reason_reaches_the_usage_comment(http, capsys):
+    record = {}
+    e2e_handler(http, record)
+    inner = http.handler
+    http.handler = lambda call: (FakeResponse(200, [{
+        "filename": "yarn.lock", "status": "modified", "additions": 1, "deletions": 0,
+        "patch": "@@ -1 +1,2 @@\n a\n+b"}]) if call["url"].endswith("/pulls/12/files") else inner(call))
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 0
+    assert not any("anthropic" in c["url"] for c in http.calls)
+    (_, _, body), = record["usage_writes"]
+    assert '"no_reviewable_diff":1' in body and '"calls":0' in body and '"skipped":1' in body
+
+
+def test_the_exclusion_count_is_logged_once_when_some_files_remain(env, monkeypatch, tmp_path, capsys):
+    config_file(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['db/*']\n")
+    env.files = [p_file("db/V1.sql"), file("src/A.java", "@@ -1,2 +1,3 @@\n a\n+KEPT\n b")]
+    run()
+    err = capsys.readouterr().err
+    assert err.count("excluded 1 of 2 file(s) from LLM input (extra=1)") == 1

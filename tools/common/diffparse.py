@@ -93,9 +93,10 @@ def parse_patch(patch):
     return {"added_lines": added, "hunks": hunks}
 
 
-def exclusion_reason(path):
+def exclusion_reason(path, extra_globs=()):
     """Why a file must not be sent to the LLM, or None. One of:
-    lockfile, minified, image, binary, generated, snapshot.
+    lockfile, minified, image, binary, generated, snapshot, or "extra" (matches one of
+    `extra_globs`, the per-repo list from config/llm.yml; the built-in rules win first).
     """
     lowered = path.lower()
     parts = lowered.split("/")
@@ -115,12 +116,15 @@ def exclusion_reason(path):
         return "generated"
     if name.endswith(_SNAPSHOT_SUFFIXES) or any(part in _SNAPSHOT_DIRS for part in parts[:-1]):
         return "snapshot"
+    if any(fnmatchcase(path, pattern) for pattern in extra_globs):
+        return "extra"
     return None
 
 
-def is_reviewable(path):
-    """Return False for lockfiles, minified, binary, image, snapshot and generated files."""
-    return exclusion_reason(path) is None
+def is_reviewable(path, extra_globs=()):
+    """Return False for lockfiles, minified, binary, image, snapshot and generated files,
+    and for anything matching `extra_globs`."""
+    return exclusion_reason(path, extra_globs) is None
 
 
 _DOC_EXTENSIONS = (".md", ".mdx", ".txt", ".rst", ".adoc")
@@ -134,11 +138,15 @@ _DOC_CONFIG_NAMES = {
 _DOC_CONFIG_DIRS = {"docs", "doc", ".github"}
 
 
-def is_docs_or_config(path):
+def is_docs_or_config(path, exempt_globs=()):
     """True for documentation and plain configuration files (no executable logic).
 
     XML and SQL are deliberately not listed: MyBatis mappers and migrations are code.
+    `exempt_globs` (config/llm.yml: skip_exempt_globs) names paths that must not count as
+    docs/config even though their name looks like it, e.g. runtime settings.
     """
+    if any(fnmatchcase(path, pattern) for pattern in exempt_globs):
+        return False
     lowered = path.lower()
     parts = lowered.split("/")
     name = parts[-1]
@@ -149,18 +157,19 @@ def is_docs_or_config(path):
     return name.endswith(_DOC_EXTENSIONS) or name.endswith(_CONFIG_EXTENSIONS)
 
 
-def docs_or_config_only(files):
+def docs_or_config_only(files, *, exclude_extra=(), skip_exempt=()):
     """True when the PR changes files, every one of them docs/config or LLM-excluded, and
     at least one is docs/config (a lockfile-only PR is not 'docs')."""
     names = [entry.get("filename", "") for entry in files]
     if not names:
         return False
-    flags = [is_docs_or_config(name) for name in names]
+    flags = [is_docs_or_config(name, skip_exempt) for name in names]
     return any(flags) and all(
-        flag or exclusion_reason(name) is not None for flag, name in zip(flags, names))
+        flag or exclusion_reason(name, exclude_extra) is not None
+        for flag, name in zip(flags, names))
 
 
-def filter_for_llm(files, tag="diffparse"):
+def filter_for_llm(files, tag="diffparse", extra_globs=()):
     """Split GitHub files-API entries into those the LLM may see and the rest.
 
     Logs how many files were excluded (and why) to stderr; paths are not logged.
@@ -169,7 +178,7 @@ def filter_for_llm(files, tag="diffparse"):
     kept = []
     excluded = {}
     for entry in files:
-        reason = exclusion_reason(entry.get("filename", ""))
+        reason = exclusion_reason(entry.get("filename", ""), extra_globs)
         if reason is None:
             kept.append(entry)
         else:

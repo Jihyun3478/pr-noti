@@ -115,3 +115,47 @@ def test_missing_or_broken_section_gives_the_defaults(tmp_path, text):
 
 def test_missing_file_gives_the_defaults(tmp_path):
     assert settings.ai_review_limits(tmp_path / "nope.yml") == settings.DEFAULT_AI_REVIEW_LIMITS
+
+
+# ---- optional path filters ----------------------------------------------------------
+
+def test_shipped_config_has_both_keys_empty():
+    assert settings.diff_filter_globs() == {"exclude_extra": [], "skip_exempt": []}
+
+
+def test_both_lists_are_read(tmp_path):
+    path = write(tmp_path, "diff_exclude_extra_globs: ['*.sql', 'legacy/*']\n"
+                           "skip_exempt_globs: ['*application*.yaml']\n")
+    assert settings.diff_filter_globs(path) == {
+        "exclude_extra": ["*.sql", "legacy/*"], "skip_exempt": ["*application*.yaml"]}
+
+
+@pytest.mark.parametrize("text", ["", "other: 1\n", "diff_exclude_extra_globs:\n",
+                                  "diff_exclude_extra_globs: []\nskip_exempt_globs: []\n"])
+def test_absent_null_or_empty_keys_are_empty_lists_without_a_warning(tmp_path, capsys, text):
+    assert settings.diff_filter_globs(write(tmp_path, text)) == {"exclude_extra": [], "skip_exempt": []}
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("value", ["'*.sql'", "3", "true", "{a: 1}", "[1, 2]", "['ok', '']", "['ok', null]"])
+def test_a_bad_value_is_ignored_with_a_warning_for_that_key_only(tmp_path, capsys, value):
+    path = write(tmp_path, "diff_exclude_extra_globs: {}\nskip_exempt_globs: ['keep/*']\n".format(value))
+    got = settings.diff_filter_globs(path)
+    assert got == {"exclude_extra": [], "skip_exempt": ["keep/*"]}
+    assert "diff_exclude_extra_globs must be a list of non-empty strings; ignoring it" in capsys.readouterr().err
+
+
+def test_a_bad_skip_key_leaves_the_exclude_key_working(tmp_path, capsys):
+    path = write(tmp_path, "diff_exclude_extra_globs: ['a/*']\nskip_exempt_globs: nope\n")
+    assert settings.diff_filter_globs(path) == {"exclude_extra": ["a/*"], "skip_exempt": []}
+    assert "skip_exempt_globs must be a list" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text", [": : bad yaml [", "- just\n- a list\n", "3\n"])
+def test_broken_or_non_mapping_files_give_empty_lists(tmp_path, text):
+    assert settings.diff_filter_globs(write(tmp_path, text)) == {"exclude_extra": [], "skip_exempt": []}
+
+
+def test_missing_file_gives_empty_lists_with_a_warning(tmp_path, capsys):
+    assert settings.diff_filter_globs(tmp_path / "nope.yml") == {"exclude_extra": [], "skip_exempt": []}
+    assert "extra path filters are off" in capsys.readouterr().err

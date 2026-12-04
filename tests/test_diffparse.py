@@ -330,3 +330,82 @@ def test_render_applies_the_priority_order_to_the_list_and_the_diffs():
     head = text.split("### ", 1)[0]
     assert head.index("tools/a.py") < head.index("tests/t.py") < head.index("README.md")
     assert text.index("### tools/a.py") < text.index("### tests/t.py") < text.index("### README.md")
+
+
+# ---- extra exclusion globs (config/llm.yml: diff_exclude_extra_globs) -----------------
+
+@pytest.mark.parametrize("path,globs,expected", [
+    ("db/migrations/V1__init.sql", ["*/migrations/*"], "extra"),
+    ("legacy/old.py", ["legacy/*"], "extra"),
+    ("data/export.csv", ["*.csv", "*.sql"], "extra"),
+    ("src/App.java", ["*.sql", "legacy/*"], None),           # no pattern matches
+    ("Legacy/old.py", ["legacy/*"], None),                     # matching is case-sensitive
+    ("yarn.lock", ["*.lock"], "lockfile"),                     # a built-in rule keeps its own name
+    ("logo.png", ["*.png"], "image"),
+])
+def test_exclusion_reason_with_extra_globs(path, globs, expected):
+    assert exclusion_reason(path, globs) == expected
+
+
+def test_no_extra_globs_means_exactly_the_old_behaviour():
+    for path in ["src/A.java", "db/migrations/V1.sql", "yarn.lock", "x.min.js", "README.md"]:
+        assert exclusion_reason(path) == exclusion_reason(path, []) == exclusion_reason(path, ())
+        assert is_reviewable(path) == is_reviewable(path, [])
+
+
+def test_is_reviewable_honours_extra_globs():
+    assert is_reviewable("db/migrations/V1.sql") is True
+    assert is_reviewable("db/migrations/V1.sql", ["*/migrations/*"]) is False
+
+
+def test_filter_for_llm_with_extra_globs_counts_them_with_the_built_in_exclusions(capsys):
+    files = [_file(n, "+x") for n in ["src/A.java", "yarn.lock", "legacy/a.py", "legacy/b.py", "x.sql"]]
+    kept = filter_for_llm(files, "t", ["legacy/*", "*.sql"])
+    assert [f["filename"] for f in kept] == ["src/A.java"]
+    err = capsys.readouterr().err
+    assert "[t] excluded 4 of 5 file(s) from LLM input (extra=3, lockfile=1)" in err   # one total
+    for leaked in ("legacy", "x.sql", "yarn.lock", "a.py"):
+        assert leaked not in err
+
+
+def test_filter_for_llm_without_extra_globs_is_unchanged(capsys):
+    files = [_file(n, "+x") for n in ["src/A.java", "yarn.lock", "legacy/a.py"]]
+    assert [f["filename"] for f in filter_for_llm(files, "t")] == ["src/A.java", "legacy/a.py"]
+    assert "excluded 1 of 3 file(s) from LLM input (lockfile=1)" in capsys.readouterr().err
+
+
+def test_docs_or_config_only_counts_extra_excluded_files_as_not_code():
+    mk = lambda *names: [{"filename": n} for n in names]  # noqa: E731
+    assert docs_or_config_only(mk("README.md", "data/big.csv")) is False             # csv is "code" today
+    assert docs_or_config_only(mk("README.md", "data/big.csv"), exclude_extra=["*.csv"]) is True
+    assert docs_or_config_only(mk("data/big.csv"), exclude_extra=["*.csv"]) is False   # nothing docs/config
+
+
+# ---- skip exemptions (config/llm.yml: skip_exempt_globs) -------------------------------
+
+@pytest.mark.parametrize("path,exempt,expected", [
+    ("src/main/resources/application.yaml", [], True),                       # config by default
+    ("src/main/resources/application.yaml", ["*application*.yaml"], False),
+    ("application.yaml", ["*application*.yaml"], False),                     # root level too
+    ("src/main/resources/application-prod.yml", ["*application*.yaml"], True),   # other extension
+    ("config/llm.yml", ["*application*.yaml"], True),
+    ("README.md", ["*application*.yaml"], True),                              # unrelated docs stay docs
+    ("src/main/resources/application.yaml", ["src/main/resources/*"], False),
+    ("src/main/resources/Application.yaml", ["*application*"], True),         # case-sensitive
+])
+def test_is_docs_or_config_with_exemptions(path, exempt, expected):
+    assert is_docs_or_config(path, exempt) is expected
+
+
+def test_no_exemptions_means_exactly_the_old_behaviour():
+    for path in ["README.md", "app.yml", "docs/a.txt", "src/App.java", "db/V1.sql", "x.properties"]:
+        assert is_docs_or_config(path) == is_docs_or_config(path, []) == is_docs_or_config(path, ())
+
+
+def test_an_exempt_file_makes_a_config_only_pr_not_docs_only():
+    mk = lambda *names: [{"filename": n} for n in names]  # noqa: E731
+    only_yaml = mk("src/main/resources/application.yaml")
+    assert docs_or_config_only(only_yaml) is True
+    assert docs_or_config_only(only_yaml, skip_exempt=["*application*.yaml"]) is False
+    assert docs_or_config_only(mk("README.md", "application.yaml"), skip_exempt=["*application*.yaml"]) is False
+    assert docs_or_config_only(mk("README.md", "app.yml"), skip_exempt=["*application*.yaml"]) is True

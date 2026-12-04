@@ -116,11 +116,11 @@ def right_side_text(patch):
     return " ".join(" ".join(lines).split())
 
 
-def reviewable_files(files):
+def reviewable_files(files, exclude_extra=()):
     """Reviewable files that have at least one added line, with what validation needs."""
     info = {}
     kept = []
-    for entry in filter_for_llm(files, "ai_review"):
+    for entry in filter_for_llm(files, "ai_review", exclude_extra):
         name = entry.get("filename", "")
         if not entry.get("patch"):
             continue
@@ -411,11 +411,20 @@ def run(repo, pr_number, dry_run=False, force=False):
         usage.record_skip("ai_review", "same_head")
         return 0
     pr_files = github.list_pr_files(repo, pr_number)
-    if docs_or_config_only(pr_files):
+    filters = settings.diff_filter_globs()
+    if docs_or_config_only(pr_files, exclude_extra=filters["exclude_extra"],
+                           skip_exempt=filters["skip_exempt"]):
         print("[ai_review] PR #{}: only docs/config files changed; skipping".format(pr_number))
         usage.record_skip("ai_review", "docs_config_only")
         return 0
-    info, files = reviewable_files(pr_files)
+    allowed = filter_for_llm(pr_files, "ai_review", filters["exclude_extra"])
+    if not allowed:
+        # Every file was excluded: there is no diff to show the LLM, so do not call it.
+        print("[ai_review] PR #{}: LLM call skipped: no_reviewable_diff".format(pr_number),
+              file=sys.stderr)
+        usage.record_skip("ai_review", "no_reviewable_diff")
+        return 0
+    info, files = reviewable_files(allowed)  # already filtered once; no second exclusion log
     if not info:
         print("[ai_review] PR #{}: no reviewable added lines; nothing to do".format(pr_number))
         usage.record_skip("ai_review", "no_reviewable_lines")

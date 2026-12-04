@@ -29,6 +29,7 @@ LLM_MAX_TOKENS = 600
 SKIP_NOTES = {
     "bot_author": "봇이 만든 PR이라 AI 요약을 생략했습니다.",
     "docs_config_only": "문서/설정 파일만 변경되어 AI 요약을 생략했습니다.",
+    "no_reviewable_diff": "AI가 읽을 변경 내용이 없어 요약을 생략했습니다.",
 }
 
 SYSTEM_PROMPT = (
@@ -85,15 +86,15 @@ def validate_summary(data):
     }
 
 
-def summarize(pr, files):
-    """Ask the LLM for a summary. Returns None when there is nothing to summarize or the output is unusable."""
-    reviewable = filter_for_llm(files, "pr_summary")
-    if not reviewable and not (pr.get("body") or "").strip():
-        usage.record_skip("pr_summary", "nothing_to_summarize")
-        return None
+def summarize(pr, files, filtered_out=0):
+    """Ask the LLM for a summary of `files` (already filtered for the LLM).
+
+    Returns None when the output is unusable. The caller must not call this without files:
+    a PR description alone is not worth a paid call.
+    """
     diff_text, _ = render_for_llm(
-        reviewable, MAX_DIFF_CHARS, settings.diff_priority_tiers(), "pr_summary",
-        filtered_out=len(files) - len(reviewable))
+        files, MAX_DIFF_CHARS, settings.diff_priority_tiers(), "pr_summary",
+        filtered_out=filtered_out)
     system, user = build_prompt(pr, diff_text)
     try:
         data = llm.call_json(
@@ -195,19 +196,29 @@ def run(repo, pr_number, dry_run=False, channel=None, resummary_percent=None):
             usage.record_skip("pr_summary", "small_change")
             return 0
 
+    filters = settings.diff_filter_globs()
     skip = "bot_author" if usage.is_bot_author(pr) else None
     files = None
     if not (skip and thread_ts):  # a skipped PR with a thread needs nothing from GitHub
         files = github.list_pr_files(repo, pr_number)
-        if not skip and docs_or_config_only(files):
+        if not skip and docs_or_config_only(
+                files, exclude_extra=filters["exclude_extra"], skip_exempt=filters["skip_exempt"]):
             skip = "docs_config_only"
+    reviewable = []
+    if files is not None and not skip:
+        reviewable = filter_for_llm(files, "pr_summary", filters["exclude_extra"])
+        if not reviewable:
+            # Nothing is left to show the LLM; the PR description alone is not worth a call.
+            skip = "no_reviewable_diff"
+            print("[pr_summary] PR #{}: LLM call skipped: no_reviewable_diff".format(pr_number),
+                  file=sys.stderr)
     if skip:
         usage.record_skip("pr_summary", skip)
         if thread_ts:
             return 0  # the root message already exists; there is nothing new to say
         summary = None
     else:
-        summary = summarize(pr, files)
+        summary = summarize(pr, reviewable, filtered_out=len(files) - len(reviewable))
     stats = compute_stats(files)
     text, blocks = build_message(pr, stats, summary, skip)
 

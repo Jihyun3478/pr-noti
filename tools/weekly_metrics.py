@@ -54,7 +54,8 @@ SKIP_REASON_LABELS = {
     "draft": "draft", "same_head": "같은 head", "small_change": "변경 폭 작음",
     "bot_author": "봇 PR", "docs_config_only": "문서/설정만", "skip_label": "skip-ai 라벨",
     "non_member": "외부 작성자", "already_reviewed": "이미 리뷰됨",
-    "no_reviewable_lines": "리뷰 대상 줄 없음", "nothing_to_summarize": "요약할 내용 없음",
+    "no_reviewable_lines": "리뷰 대상 줄 없음",
+    "no_reviewable_diff": "리뷰할 diff 없음", "nothing_to_summarize": "요약할 내용 없음",
     "no_earlier_review": "이전 리뷰 없음", "no_threads": "리뷰 스레드 없음",
 }
 DEFAULT_WINDOW_DAYS = 7
