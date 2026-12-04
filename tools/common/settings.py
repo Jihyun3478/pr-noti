@@ -25,3 +25,35 @@ def resummary_change_percent(path=None):
               .format(DEFAULT_RESUMMARY_PERCENT), file=sys.stderr)
         return DEFAULT_RESUMMARY_PERCENT
     return float(value)
+
+
+def _string_list(value):
+    return isinstance(value, list) and all(isinstance(item, str) and item for item in value)
+
+
+def diff_priority_tiers(path=None):
+    """File priority tiers for the LLM diff budget: [{"name", "paths", "exclude"}, ...].
+
+    Highest priority first. A missing or invalid setting yields [] (no tiers: every file is
+    in one tier and only the changed-line count orders them) after a warning, rather than
+    silently falling back to rules hardcoded here.
+    """
+    path = Path(path) if path else CONFIG_PATH
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        print("[settings] cannot read {}; diff priority tiers are off".format(path.name),
+              file=sys.stderr)
+        return []
+    raw = data.get("diff_priority_tiers") if isinstance(data, dict) else None
+    if raw is None:
+        return []
+    tiers = []
+    for item in raw if isinstance(raw, list) else [None]:
+        if not (isinstance(item, dict) and isinstance(item.get("name"), str)
+                and _string_list(item.get("paths")) and _string_list(item.get("exclude", []))):
+            print("[settings] diff_priority_tiers is invalid; the tiers are off", file=sys.stderr)
+            return []
+        tiers.append({"name": item["name"], "paths": list(item["paths"]),
+                      "exclude": list(item.get("exclude", []))})
+    return tiers
