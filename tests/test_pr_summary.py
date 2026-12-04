@@ -738,3 +738,64 @@ def test_summary_log_has_counts_but_no_paths(env, capsys):
     err = capsys.readouterr().err
     assert re.search(r"\[pr_summary\] diff budget: included \d+ file\(s\), omitted \d+", err)
     assert "llm.py" not in err
+
+
+# ---- extra exclusions from config/llm.yml (diff_exclude_extra_globs) ------------------
+
+from tools.common import settings  # noqa: E402
+
+
+def use_config(monkeypatch, tmp_path, text):
+    path = tmp_path / "llm.yml"
+    path.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(settings, "CONFIG_PATH", path)
+
+
+CODE_PLUS_SQL = [
+    {"filename": "src/CartService.java", "status": "modified", "additions": 30, "deletions": 5,
+     "patch": "@@ -1,2 +1,3 @@\n a\n+JAVA_DIFF_MARKER\n b"},
+    {"filename": "db/migrations/V9__big.sql", "status": "added", "additions": 900, "deletions": 0,
+     "patch": "@@ -0,0 +1 @@\n+SQL_DIFF_MARKER"},
+]
+
+
+def test_without_the_key_a_sql_file_is_summarized_as_before(env):
+    env.files = CODE_PLUS_SQL
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    user = env.llm_calls[0]["user"]
+    assert "JAVA_DIFF_MARKER" in user and "SQL_DIFF_MARKER" in user
+
+
+def test_an_empty_list_is_the_same_as_no_key(env, monkeypatch, tmp_path):
+    use_config(monkeypatch, tmp_path, "diff_exclude_extra_globs: []\nskip_exempt_globs: []\n")
+    env.files = CODE_PLUS_SQL
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert "SQL_DIFF_MARKER" in env.llm_calls[0]["user"]
+
+
+def test_a_file_matching_an_extra_glob_gets_no_diff_in_the_prompt(env, monkeypatch, tmp_path, capsys):
+    use_config(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['*/migrations/*']\n")
+    env.files = CODE_PLUS_SQL
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    user = env.llm_calls[0]["user"]
+    assert "JAVA_DIFF_MARKER" in user and "SQL_DIFF_MARKER" not in user
+    assert "V9__big.sql" not in user                                # not even in the file list
+    assert "1 file(s) such as lockfiles or binaries were filtered out" in user
+    err = capsys.readouterr().err
+    assert "[pr_summary] excluded 1 of 2 file(s) from LLM input (extra=1)" in err
+    assert "migrations" not in err and "V9__big" not in err        # paths are never logged
+
+
+def test_the_size_line_still_counts_the_extra_excluded_file(env, monkeypatch, tmp_path):
+    use_config(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['*/migrations/*']\n")
+    env.files = CODE_PLUS_SQL
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert "파일 2개 · +930 / -5" in message_text(env.posted[0])    # size is computed by code on all files
+
+
+def test_a_bad_extra_glob_setting_warns_and_is_ignored(env, monkeypatch, tmp_path, capsys):
+    use_config(monkeypatch, tmp_path, "diff_exclude_extra_globs: '*/migrations/*'\n")   # not a list
+    env.files = CODE_PLUS_SQL
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert "SQL_DIFF_MARKER" in env.llm_calls[0]["user"]
+    assert "diff_exclude_extra_globs must be a list of non-empty strings; ignoring it" in capsys.readouterr().err

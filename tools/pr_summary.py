@@ -85,9 +85,9 @@ def validate_summary(data):
     }
 
 
-def summarize(pr, files):
+def summarize(pr, files, exclude_extra=()):
     """Ask the LLM for a summary. Returns None when there is nothing to summarize or the output is unusable."""
-    reviewable = filter_for_llm(files, "pr_summary")
+    reviewable = filter_for_llm(files, "pr_summary", exclude_extra)
     if not reviewable and not (pr.get("body") or "").strip():
         usage.record_skip("pr_summary", "nothing_to_summarize")
         return None
@@ -195,11 +195,12 @@ def run(repo, pr_number, dry_run=False, channel=None, resummary_percent=None):
             usage.record_skip("pr_summary", "small_change")
             return 0
 
+    filters = settings.diff_filter_globs()
     skip = "bot_author" if usage.is_bot_author(pr) else None
     files = None
     if not (skip and thread_ts):  # a skipped PR with a thread needs nothing from GitHub
         files = github.list_pr_files(repo, pr_number)
-        if not skip and docs_or_config_only(files):
+        if not skip and docs_or_config_only(files, exclude_extra=filters["exclude_extra"]):
             skip = "docs_config_only"
     if skip:
         usage.record_skip("pr_summary", skip)
@@ -207,7 +208,7 @@ def run(repo, pr_number, dry_run=False, channel=None, resummary_percent=None):
             return 0  # the root message already exists; there is nothing new to say
         summary = None
     else:
-        summary = summarize(pr, files)
+        summary = summarize(pr, files, filters["exclude_extra"])
     stats = compute_stats(files)
     text, blocks = build_message(pr, stats, summary, skip)
 

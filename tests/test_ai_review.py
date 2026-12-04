@@ -1288,3 +1288,52 @@ def test_the_tokens_of_a_failed_run_are_still_counted_without_a_head(http, capsy
     code, record, out, err = cut_run(http, "not json", capsys, stop_reason="end_turn")
     (_, _, body), = record["usage_writes"]
     assert '"calls":1' in body and '"input_tokens":3' in body and "head_sha" not in body
+
+
+# ---- extra exclusions from config/llm.yml (diff_exclude_extra_globs) ------------------
+
+def config_file(monkeypatch, tmp_path, text):
+    path = tmp_path / "llm.yml"
+    path.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(settings, "CONFIG_PATH", path)
+
+
+SQL_PATCH = "@@ -0,0 +1,2 @@\n+SQL_REVIEW_MARKER_1\n+SQL_REVIEW_MARKER_2"
+
+
+def test_extra_excluded_files_are_not_in_the_review_prompt_or_the_validation(env, monkeypatch, tmp_path, capsys):
+    config_file(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['db/*']\n")
+    env.files = FILES + [file("db/V1.sql", SQL_PATCH)]
+    env.llm_result = {"findings": [
+        finding(),
+        finding(path="db/V1.sql", line=1, evidence="SQL_REVIEW_MARKER_1")]}   # the model "saw" nothing of it
+    run()
+    assert "SQL_REVIEW_MARKER" not in env.llm_calls[0]["user"]
+    assert [c["path"] for c in env.created[0]["comments"]] == ["src/A.java"]     # never commentable either
+    err = capsys.readouterr().err
+    assert "[ai_review] excluded 3 of 5 file(s) from LLM input (extra=1, image=1, lockfile=1)" in err
+    assert "db/V1" not in err and "candidates=2 valid=1 posted=1 (dropped: invalid=1" in err
+
+
+def test_without_the_key_the_same_file_is_reviewed(env):
+    env.files = FILES + [file("db/V1.sql", SQL_PATCH)]
+    env.llm_result = {"findings": [finding(path="db/V1.sql", line=1, evidence="SQL_REVIEW_MARKER_1")]}
+    run()
+    assert "SQL_REVIEW_MARKER_1" in env.llm_calls[0]["user"]
+    assert [c["path"] for c in env.created[0]["comments"]] == ["db/V1.sql"]
+
+
+def test_a_bad_extra_glob_setting_is_ignored_with_a_warning_in_ai_review(env, monkeypatch, tmp_path, capsys):
+    config_file(monkeypatch, tmp_path, "diff_exclude_extra_globs: [1, 2]\n")
+    env.files = FILES + [file("db/V1.sql", SQL_PATCH)]
+    env.llm_result = {"findings": []}
+    run()
+    assert "SQL_REVIEW_MARKER_1" in env.llm_calls[0]["user"]
+    assert "diff_exclude_extra_globs must be a list" in capsys.readouterr().err
+
+
+def test_a_pr_of_docs_and_extra_excluded_files_only_is_skipped(env, monkeypatch, tmp_path):
+    config_file(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['db/*']\n")
+    env.files = [file("README.md", "@@ -1 +1,2 @@\n a\n+b"), file("db/V1.sql", SQL_PATCH)]
+    run()
+    assert nothing_happened(env) and skipped() == ["docs_config_only"]
