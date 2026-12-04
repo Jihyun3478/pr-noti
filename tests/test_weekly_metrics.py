@@ -152,8 +152,8 @@ def test_authors_own_review_replies_are_not_human_reviews():
 
 def test_pr_without_any_timeline_events_has_no_data_and_does_not_crash():
     a = analyze([])
-    assert a == {"number": 1, "first_review_hours": None, "fix_commits": 0,
-                 "re_review_hours": [], "re_review_unanswered": 0}
+    assert a == {"number": 1, "human_reviews": 0, "first_review_hours": None, "rounds": 0,
+                 "round_hours": [], "request_hours": [], "request_unanswered": 0}
 
 
 def test_events_with_missing_fields_are_ignored():
@@ -161,56 +161,135 @@ def test_events_with_missing_fields_are_ignored():
               {"event": "reviewed", "user": {"login": None}, "submitted_at": at(1)},
               {"event": "reviewed", "user": {"login": "kim"}, "submitted_at": None},
               {"event": "committed"}, {"event": "review_requested"}, {}]
-    assert analyze(events)["first_review_hours"] is None
+    a = analyze(events)
+    assert a["first_review_hours"] is None and a["human_reviews"] == 0 and a["rounds"] == 0
 
 
-def test_only_commits_after_the_first_review_count_and_merge_commits_do_not():
-    a = analyze([committed(1), reviewed("kim", 5), committed(6), committed(7, parents=2), committed(8)])
-    assert a["fix_commits"] == 2
+def test_review_during_draft_is_a_human_review_but_not_the_first_review():
+    a = analyze([reviewed("kim", 3), ready(10)], created=0)
+    assert a["human_reviews"] == 1 and a["first_review_hours"] is None
 
 
-def test_no_review_means_no_fix_commits_are_counted():
-    assert analyze([committed(1), committed(2)])["fix_commits"] == 0
+# ---- fix rounds (c) and after-fix re-review samples (d) -------------------
 
+def test_a_commit_between_two_reviews_is_one_round_and_one_sample():
+    a = analyze([reviewed("kim", 10), committed(12), reviewed("lee", 20)], merged=100)
+    assert a["rounds"] == 0 + 1 and a["round_hours"] == [pytest.approx(8.0)]
+
+
+def test_several_commits_in_one_interval_count_as_one_round_and_the_first_commit_starts_the_sample():
+    a = analyze([reviewed("kim", 10), committed(12), committed(15), committed(18), reviewed("kim", 20)])
+    assert a["rounds"] == 1 and a["round_hours"] == [pytest.approx(8.0)]
+
+
+def test_last_review_interval_runs_to_the_merge_time_and_gives_no_sample():
+    a = analyze([reviewed("kim", 10), committed(50)], merged=100)
+    assert a["rounds"] == 1 and a["round_hours"] == []
+
+
+def test_each_review_has_its_own_interval():
+    events = [reviewed("kim", 10), committed(12), reviewed("lee", 20), committed(25), reviewed("kim", 30),
+              committed(60)]
+    a = analyze(events, merged=100)
+    assert a["rounds"] == 3
+    assert a["round_hours"] == [pytest.approx(8.0), pytest.approx(5.0)]     # the 3rd round has no next review
+
+
+def test_an_interval_without_commits_is_not_a_round():
+    a = analyze([reviewed("kim", 10), reviewed("lee", 20), committed(25)], merged=100)
+    assert a["rounds"] == 1 and a["round_hours"] == []
+
+
+def test_commits_before_the_first_review_do_not_count():
+    a = analyze([committed(1), committed(5), reviewed("kim", 10)])
+    assert a["rounds"] == 0
+
+
+def test_merge_commits_count_like_any_other_commit():
+    a = analyze([reviewed("kim", 10), committed(12, parents=2), reviewed("lee", 20)])
+    assert a["rounds"] == 1
+
+
+def test_interval_boundaries_exclude_the_review_time_and_include_the_next_review_time():
+    # the commit at 10 is not "after" review 1; the commit at 20 is inside (10, 20] and is the
+    # round's first commit, so the sample is 0h; review 2's own interval (20, 100] is empty
+    a = analyze([reviewed("kim", 10), committed(10), reviewed("lee", 20), committed(20)], merged=100)
+    assert a["rounds"] == 1 and a["round_hours"] == [pytest.approx(0.0)]
+    b = analyze([reviewed("kim", 10), committed(100)], merged=100)           # exactly at merge time
+    assert b["rounds"] == 1
+    c = analyze([reviewed("kim", 10), committed(101)], merged=100)           # after the merge
+    assert c["rounds"] == 0
+
+
+def test_a_last_review_of_an_unmerged_pr_has_no_interval():
+    a = analyze([reviewed("kim", 10), committed(12)], merged=None)
+    assert a["rounds"] == 0
+
+
+def test_bot_and_author_reviews_do_not_split_or_open_intervals():
+    events = [reviewed("kim", 10), reviewed("coderabbitai[bot]", 11, typ="Bot"), reviewed("dev", 12),
+              committed(15), reviewed("lee", 20)]
+    a = analyze(events, author="dev")
+    assert a["human_reviews"] == 2 and a["rounds"] == 1 and a["round_hours"] == [pytest.approx(5.0)]
+
+
+def test_events_are_ordered_by_time_not_by_arrival():
+    a = analyze([reviewed("lee", 20), committed(12), reviewed("kim", 10)])
+    assert a["rounds"] == 1 and a["round_hours"] == [pytest.approx(8.0)]
+
+
+def test_a_pr_with_no_review_has_no_rounds_even_with_commits():
+    assert analyze([committed(1), committed(2)])["rounds"] == 0
+
+
+# ---- auxiliary: request response time -------------------------------------
 
 def test_re_request_to_someone_who_already_reviewed_is_timed_to_their_next_review():
     events = [requested("kim", 0), reviewed("kim", 2), requested("kim", 10), reviewed("kim", 11.5)]
     a = analyze(events)
-    assert a["re_review_hours"] == [pytest.approx(1.5)] and a["re_review_unanswered"] == 0
+    assert a["request_hours"] == [pytest.approx(1.5)] and a["request_unanswered"] == 0
 
 
 def test_first_request_is_not_a_re_request():
-    assert analyze([requested("kim", 0), reviewed("kim", 2)])["re_review_hours"] == []
+    assert analyze([requested("kim", 0), reviewed("kim", 2)])["request_hours"] == []
 
 
 def test_re_request_answered_by_somebody_else_is_unanswered():
     a = analyze([reviewed("kim", 1), requested("kim", 5), reviewed("lee", 6)])
-    assert a["re_review_hours"] == [] and a["re_review_unanswered"] == 1
+    assert a["request_hours"] == [] and a["request_unanswered"] == 1
 
 
 def test_team_requests_and_bot_or_author_requests_are_ignored():
     events = [reviewed("kim", 1), {"event": "review_requested", "created_at": at(5),
                                    "requested_team": {"name": "backend"}},
               requested("coderabbitai[bot]", 5), requested("dev", 5)]
-    assert analyze(events)["re_review_hours"] == [] and analyze(events)["re_review_unanswered"] == 0
+    a = analyze(events)
+    assert a["request_hours"] == [] and a["request_unanswered"] == 0
 
 
 # ---- aggregation --------------------------------------------------------
 
-def a(first=None, fixes=0, re_hours=(), unanswered=0):
-    return {"number": 0, "first_review_hours": first, "fix_commits": fixes,
-            "re_review_hours": list(re_hours), "re_review_unanswered": unanswered}
+def a(first=None, rounds=0, round_hours=(), human=None, req=(), unanswered=0):
+    human = (1 if first is not None or rounds else 0) if human is None else human
+    return {"number": 0, "human_reviews": human, "first_review_hours": first, "rounds": rounds,
+            "round_hours": list(round_hours), "request_hours": list(req), "request_unanswered": unanswered}
 
 
-def test_aggregate_computes_medians_counts_and_ratio_over_reviewed_prs():
-    m = wm.aggregate([a(1, 2), a(3, 2), a(30, 1), a(24, 5), a(None, 9), a(2, 0, [1, 3], 1)])
+def test_aggregate_computes_medians_counts_ratio_and_average_rounds_over_reviewed_prs():
+    m = wm.aggregate([a(1, 2), a(3, 2), a(30, 1), a(24, 5), a(None), a(2, 0, [1, 3], req=[2, 4], unanswered=1)])
     assert m["pr_count"] == 6 and m["reviewed_count"] == 5 and m["unreviewed_count"] == 1
-    assert m["first_review_median"] == 3
+    assert m["first_review_median"] == 3 and m["first_review_n"] == 5
     assert m["over_24h_count"] == 1                       # exactly 24h is not over
-    assert m["multi_fix_count"] == 3                      # the unreviewed PR's commits do not count
+    assert m["multi_fix_count"] == 3
     assert m["multi_fix_ratio"] == pytest.approx(3 / 5)
-    assert m["multi_fix_ratio_of_all"] == pytest.approx(3 / 6)
-    assert m["re_review_median"] == 2 and m["re_review_n"] == 2 and m["re_review_unanswered"] == 1
+    assert m["avg_rounds"] == pytest.approx(10 / 5)       # (2 + 2 + 1 + 5 + 0) / 5
+    assert m["re_review_median"] == 2 and m["re_review_n"] == 2
+    assert m["request_median"] == 3 and m["request_n"] == 2 and m["request_unanswered"] == 1
+
+
+def test_a_pr_reviewed_only_during_draft_counts_in_the_denominator_but_not_in_the_first_review_sample():
+    m = wm.aggregate([a(None, 2, human=1), a(2, 0)])
+    assert m["reviewed_count"] == 2 and m["first_review_n"] == 1 and m["multi_fix_count"] == 1
 
 
 def test_median_of_an_even_sample_is_the_mean_of_the_middle_two():
@@ -219,14 +298,39 @@ def test_median_of_an_even_sample_is_the_mean_of_the_middle_two():
 
 def test_aggregate_of_nothing_has_no_values_instead_of_errors():
     m = wm.aggregate([])
-    assert m["pr_count"] == 0 and m["first_review_median"] is None
-    assert m["multi_fix_ratio"] is None and m["re_review_median"] is None
+    assert m["pr_count"] == 0 and m["first_review_median"] is None and m["avg_rounds"] is None
+    assert m["multi_fix_ratio"] is None and m["re_review_median"] is None and m["request_median"] is None
+
+
+def synthetic_baseline_population():
+    """52 PRs built to have the expected baseline shape: 8 unreviewed, 44 reviewed, 6 over 24h,
+    16 PRs with 2 rounds, avg 53/44 rounds, 42 re-review samples with median 0.95h."""
+    prs = [a(None) for _ in range(8)]
+    firsts = [1.0] * 22 + [2.0] * 16 + [30.0] * 6                    # median of 44 values = 1.5
+    rounds = [2] * 16 + [1] * 21 + [0] * 7
+    samples = [0.9] * 21 + [1.0] * 21
+    for i in range(44):
+        prs.append(a(firsts[i], rounds[i]))
+    prs[8]["round_hours"] = samples                                  # all samples on one PR is enough
+    return prs
+
+
+def test_synthetic_population_with_the_baseline_shape_reproduces_every_row():
+    metrics = wm.aggregate(synthetic_baseline_population())
+    assert metrics["pr_count"] == 52 and metrics["reviewed_count"] == 44
+    assert metrics["first_review_median"] == 1.5 and metrics["over_24h_count"] == 6
+    assert (metrics["multi_fix_count"], round(metrics["multi_fix_ratio"] * 100)) == (16, 36)
+    assert round(metrics["avg_rounds"], 1) == 1.2
+    assert metrics["re_review_median"] == pytest.approx(0.95) and metrics["re_review_n"] == 42
+    out = comparison(metrics)
+    assert "모든 지표가 기준선과 일치" in out and "| X |" not in out
 
 
 # ---- Slack message ------------------------------------------------------
 
 CONFIG = {"baseline": {"pr_count": 52, "first_review_median_hours": 1.5, "over_24h_count": 6,
-                       "multi_fix_count": 16, "multi_fix_percent": 36, "re_review_median_hours": 0.95},
+                       "multi_fix_count": 16, "multi_fix_percent": 36, "avg_rounds": 1.2,
+                       "re_review_median_hours": 0.95},
           "definitions_verified": False}
 
 
@@ -239,26 +343,35 @@ def message(metrics, config=CONFIG):
 
 
 def full_metrics(n=6):
-    return wm.aggregate([a(1 + i, i % 3, [1.0]) for i in range(n)])
+    return wm.aggregate([a(1 + i, i % 3, [1.0], req=[2.0]) for i in range(n)])
 
 
 def test_message_shows_values_next_to_the_baseline():
     _, _, text = message(full_metrics(6))
     assert "기준선 1.50시간" in text and "기준선 6개" in text
-    assert "기준선 16개 (36%)" in text and "기준선 0.95시간" in text
+    assert "기준선 16개 (36%) · 평균 1.2라운드" in text and "기준선 0.95시간" in text
     assert "2026-09-01 ~ 2026-09-07" in text and "`backend-dev`" in text
+    assert "평균 1.0라운드" in text                              # rounds per PR is part of metric c
 
 
 def test_message_spells_out_every_definition_one_line_each():
     _, blocks, text = message(full_metrics(6))
     for definition in wm.DEFINITIONS:
         assert "• " + definition in text
-    assert len(wm.DEFINITIONS) == 5
+    assert len(wm.DEFINITIONS) == 6
+    assert "라운드" in wm.DEFINITIONS[3] and "머지 커밋 포함" in wm.DEFINITIONS[3]
+    assert "첫 커밋" in wm.DEFINITIONS[4] and "기준선과 비교 안 함" in wm.DEFINITIONS[5]
+
+
+def test_the_request_response_metric_is_shown_as_auxiliary_without_a_baseline():
+    _, _, text = message(full_metrics(6))
+    line = next(l for l in text.split("\n") if "재요청 응답 시간 (중앙값)" in l and l.startswith("• (보조)"))
+    assert "기준선" not in line and "n=6" in line
 
 
 def test_small_samples_are_marked_and_not_emphasised():
     _, _, text = message(full_metrics(3))
-    assert text.count("표본 부족") == 4                       # every metric has n < 5
+    assert text.count("표본 부족") == 5                       # all five metric lines have n < 5
     assert "*1.00시간*" not in text and "*2.00시간*" not in text
     assert "참고용" in text
 
@@ -272,13 +385,13 @@ def test_each_metric_is_judged_on_its_own_sample_size():
     m = wm.aggregate([a(1 + i, 0, [1.0] if i < 2 else []) for i in range(6)])
     _, _, text = message(m)
     lines = {line.split(":")[0]: line for line in text.split("\n") if line.startswith("• ")}
-    assert "표본 부족" in lines["• 재요청부터 재리뷰까지 (중앙값)"]
+    assert "표본 부족" in lines["• 수정 후 재리뷰까지 (중앙값)"]
     assert "표본 부족" not in lines["• 첫 사람 리뷰까지 (중앙값)"]
 
 
 def test_week_without_merged_prs_says_there_is_no_data():
     _, _, text = message(wm.aggregate([]))
-    assert text.count("데이터 없음") == 4 and "머지된 PR 0개" in text
+    assert text.count("데이터 없음") == 5 and "머지된 PR 0개" in text
 
 
 def test_unverified_definitions_carry_a_todo_marker_until_confirmed():
@@ -287,7 +400,7 @@ def test_unverified_definitions_carry_a_todo_marker_until_confirmed():
 
 
 def test_section_stays_under_slack_limit_and_unanswered_requests_are_disclosed():
-    m = {**full_metrics(6), "re_review_unanswered": 2}
+    m = {**full_metrics(6), "request_unanswered": 2}
     _, blocks, text = message(m)
     assert all(len(b["text"]["text"]) < 3000 for b in blocks if "text" in b)
     assert "응답 없는 재요청 2건" in text
@@ -296,22 +409,22 @@ def test_section_stays_under_slack_limit_and_unanswered_requests_are_disclosed()
 # ---- baseline comparison ------------------------------------------------
 
 def metrics_like(**over):
-    base = {"pr_count": 52, "reviewed_count": 44, "unreviewed_count": 8,
-            "first_review_median": 1.5, "over_24h_count": 6, "multi_fix_count": 16,
-            "multi_fix_ratio": 16 / 44, "multi_fix_ratio_of_all": 16 / 52,
-            "re_review_median": 0.95, "re_review_n": 12, "re_review_unanswered": 1}
+    base = {"pr_count": 52, "reviewed_count": 44, "unreviewed_count": 8, "first_review_median": 1.5,
+            "first_review_n": 44, "over_24h_count": 6, "multi_fix_count": 16, "multi_fix_ratio": 16 / 44,
+            "avg_rounds": 1.2, "re_review_median": 0.95, "re_review_n": 42, "request_median": 2.0,
+            "request_n": 9, "request_unanswered": 1}
     return {**base, **over}
 
 
 def comparison(metrics):
-    since, until = wm.resolve_range("2026-08-05", "2026-11-23")
+    since, until = wm.resolve_range("2026-07-30", "2026-12-04")
     return wm.render_comparison(metrics, wm.load_config(), "backend-dev", since, until)
 
 
 def test_matching_values_are_reported_as_matching_without_candidates():
     out = comparison(metrics_like())
     assert "모든 지표가 기준선과 일치" in out and "후보" not in out
-    assert out.count("| O |") == 6 and "| X |" not in out
+    assert out.count("| O |") == 9 and "| X |" not in out
 
 
 def test_mismatch_shows_a_table_with_differences_and_candidates_only_for_failing_rows():
@@ -323,17 +436,19 @@ def test_mismatch_shows_a_table_with_differences_and_candidates_only_for_failing
     assert "[첫 리뷰 중앙값]" in out and "시작 시점" in out
     assert "[24시간 초과 PR 수]" in out and "초과(>)인지 이상(>=)인지" in out
     assert "[머지된 PR 수]" in out and "기간 경계" in out
-    assert "[재리뷰 중앙값]" not in out and "재요청의 정의" not in out     # matching rows get no candidates
-    assert "분모: 리뷰 받은 PR" not in out
+    assert "[수정 후 재리뷰 중앙값]" not in out and "샘플의 시작" not in out   # matching rows get no candidates
+    assert "라운드 구간의 경계" not in out
 
 
-def test_multi_fix_mismatch_lists_the_denominator_candidate_and_reference_numbers():
-    out = comparison(metrics_like(multi_fix_count=13, multi_fix_ratio=13 / 44, multi_fix_ratio_of_all=13 / 52))
+def test_round_metrics_mismatch_lists_round_candidates_and_the_gap_as_it_is():
+    out = comparison(metrics_like(multi_fix_count=13, multi_fix_ratio=13 / 44, avg_rounds=1.0,
+                                  re_review_median=1.40, re_review_n=39))
     assert "| 2회 이상 수정 PR 수 | 16 | 13 | -3 | X |" in out
     assert "| 2회 이상 수정 비율(%) | 36 | 30 | -6%p | X |" in out
-    assert "분모: 리뷰 받은 PR vs 머지된 PR 전체" in out
-    assert "전체 머지 PR 대비로 보면 25.0%" in out
-    assert "분모는 약 44.4개" in out                                         # the baseline's own inconsistency
+    assert "| PR당 평균 라운드 | 1.2 | 1.0 | -0.2 | X |" in out
+    assert "| 수정 후 재리뷰 중앙값 | 0.95시간 | 1.40시간 | +0.45시간 | X |" in out
+    assert "| 수정 후 재리뷰 표본 수 | 42 | 39 | -3 | X |" in out
+    assert "라운드 구간의 경계" in out and "샘플의 시작" in out and "표본 수 차이" in out
 
 
 def test_median_tolerance_is_five_hundredths_of_an_hour():
@@ -342,23 +457,31 @@ def test_median_tolerance_is_five_hundredths_of_an_hour():
     assert "| 첫 리뷰 중앙값 | 1.50시간 | 1.56시간 | +0.06시간 | X |" in out
 
 
+def test_the_auxiliary_request_response_metric_is_shown_but_never_compared():
+    out = comparison(metrics_like(request_median=9.0, request_n=1))
+    assert "재요청 응답 시간 중앙값 9.00시간 (표본 1건)" in out and "| X |" not in out
+    assert "재요청" not in out.split("참고(")[0]                  # not part of the table
+
+
 def test_comparison_with_no_data_does_not_crash_and_marks_everything_as_mismatch():
     out = comparison(wm.aggregate([]))
-    assert out.count("| X |") == 6 and "재현되지 않았습니다" in out
+    assert out.count("| X |") == 9 and "재현되지 않았습니다" in out
 
 
-def test_candidates_never_instruct_changing_values_automatically():
-    assert set(wm.CANDIDATES) == {"pr_count", "first_review", "over_24h", "multi_fix", "re_review"}
+def test_candidates_cover_every_compared_row_group():
+    assert set(wm.CANDIDATES) == {"pr_count", "reviewed", "first_review", "over_24h", "multi_fix", "re_review"}
 
 
 # ---- config and workflow ------------------------------------------------
 
 def test_baseline_config_holds_the_agreed_values():
     b = wm.load_config()["baseline"]
-    assert (b["period_since"], b["period_until"], b["base"], b["pr_count"]) == (
-        "2026-08-05", "2026-11-23", "backend-dev", 52)
+    assert (b["period_since"], b["period_until"], b["base"], b["pr_count"], b["reviewed_pr_count"]) == (
+        "2026-07-30", "2026-12-04", "backend-dev", 52, 44)
     assert (b["first_review_median_hours"], b["over_24h_count"], b["multi_fix_count"],
-            b["multi_fix_percent"], b["re_review_median_hours"]) == (1.5, 6, 16, 36, 0.95)
+            b["multi_fix_percent"], b["avg_rounds"], b["re_review_median_hours"],
+            b["re_review_sample"]) == (1.5, 6, 16, 36, 1.2, 0.95, 42)
+    # stays false until a real run matches (see the README); never flipped by code
     assert wm.load_config()["definitions_verified"] is False
 
 
@@ -449,16 +572,16 @@ def test_compare_baseline_defaults_to_the_baseline_period_and_never_touches_slac
     assert wm.main(["--repo", REPO, "--compare-baseline"]) == 0
     assert "slack" not in record and all(c["method"] == "GET" for c in http.calls)
     out = capsys.readouterr().out
-    assert "2026-08-05 ~ 2026-11-23" in out and "base backend-dev" in out and "| 지표 |" in out
+    assert "2026-07-30 ~ 2026-12-04" in out and "base backend-dev" in out and "| 지표 |" in out
 
 
 def test_compare_baseline_uses_explicit_arguments_as_given(http, capsys):
     record = {}
     e2e(http, record, [], {})
-    argv = ["--repo", REPO, "--compare-baseline", "--since", "2026-08-05", "--until", "2026-11-23",
+    argv = ["--repo", REPO, "--compare-baseline", "--since", "2026-07-30", "--until", "2026-12-04",
             "--base", "backend-dev"]
     assert wm.main(argv) == 0
-    assert "2026-08-05 ~ 2026-11-23" in capsys.readouterr().out
+    assert "2026-07-30 ~ 2026-12-04" in capsys.readouterr().out
 
 
 def test_cli_rejects_a_bad_date_and_reports_api_errors_without_traceback(http, capsys):

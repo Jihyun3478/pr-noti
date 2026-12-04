@@ -39,8 +39,18 @@
 ## 주간 측정 리포트 (`tools.weekly_metrics`)
 - `python -m tools.weekly_metrics --repo OWNER/NAME --dry-run`: 지난 7일간 `--base`(기본 `backend-dev`)로 머지된 PR의 지표를 계산해 Slack payload만 출력한다. GitHub에는 GET만 보낸다.
 - `--since/--until YYYY-MM-DD`: KST 기준, 둘 다 해당 날짜를 포함한다.
-- `--compare-baseline`: 기준선 기간(2026-08-05 ~ 2026-11-23, `backend-dev`)을 재현해 기준선과의 차이를 표로 출력한다(Slack 전송 없음). 재현되지 않으면 정의 차이 후보만 보여 주며 정의는 자동으로 바뀌지 않는다.
-- 기준선 값과 `definitions_verified`는 `config/metrics.yml`에 있다. 정의가 기준선과 같다고 확인되기 전까지 Slack 메시지에 TODO 경고가 붙는다.
+- `--compare-baseline`: 기준선 기간(2026-07-30 ~ 2026-12-04, `backend-dev`)을 재현해 기준선과의 차이를 표로 출력한다(Slack 전송 없음). 재현되지 않으면 차이를 그대로 보여 주고 정의 차이 후보만 알려 준다. 정의는 값에 맞춰 바꾸지 않는다.
+  - 기대값: 머지 PR 52, 사람 리뷰 받은 PR 44, 첫 리뷰 중앙값 약 1.5시간, 24시간 초과 6개, 2회 이상 수정 16개(36%), 평균 1.2라운드, 수정 후 재리뷰 중앙값 0.95시간(표본 42).
+- 기준선 값과 `definitions_verified`는 `config/metrics.yml`에 있다. 실제 레포에서 위 기대값이 재현되기 전까지 `false`이고, 그동안 Slack 메시지에 TODO 경고가 붙는다.
+
+### 지표 정의
+- **시작**: PR 생성과 마지막 draft 해제(`ready_for_review`) 중 늦은 시점.
+- **사람 리뷰**: 봇(type Bot, `[bot]` 접미사, CodeRabbit, github-actions 등)과 PR 작성자 본인을 뺀, 제출된 리뷰(상태 무관).
+- **첫 리뷰 시간 / 24시간 초과**: 시작 이후 첫 사람 리뷰까지의 중앙값, 그리고 24시간을 넘긴(초과) PR 수.
+- **2회 이상 수정(수정 라운드)**: 사람 리뷰를 시간순으로 놓고, 리뷰 i의 시각 초과 ~ 다음 사람 리뷰 시각 이하 사이에 커밋(머지 커밋 포함, committer date)이 1개 이상이면 라운드 1회. 마지막 리뷰의 구간은 머지 시각까지. 라운드가 2회 이상인 PR 수와 비율, PR당 평균 라운드를 보고한다. 분모는 사람 리뷰를 1개 이상 받은 PR.
+- **수정 후 재리뷰 시간**: 라운드마다 (리뷰 i 이후 첫 커밋 시각 → 다음 사람 리뷰 시각)을 한 샘플로 하고, 전체 샘플의 중앙값과 표본 수를 보고한다. 마지막 리뷰 뒤의 라운드는 다음 리뷰가 없어 샘플이 없다.
+- **재요청 응답 시간(보조, 기준선과 비교 안 함)**: 이미 리뷰한 사람에게 리뷰를 재요청한 시점부터 그 사람의 다음 리뷰까지의 중앙값과 표본 수.
+- 표본이 5개 미만인 지표는 "표본 부족"으로 표시하고 강조하지 않는다.
 
 ## 푸시 알림 (`tools.notify_push`)
 - `python -m tools.notify_push --repo OWNER/NAME --ref refs/heads/main --before SHA --after SHA --pusher NAME --dry-run`: 기본 브랜치 push의 Slack payload만 출력한다(GET만 사용).

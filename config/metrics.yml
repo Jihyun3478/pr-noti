@@ -1,14 +1,17 @@
 # Baseline for tools/weekly_metrics.py: measured earlier by hand, backend PRs only.
 baseline:
-  period_since: "2026-08-05"
-  period_until: "2026-11-23"
+  period_since: "2026-07-30"
+  period_until: "2026-12-04"
   base: backend-dev
   pr_count: 52
+  reviewed_pr_count: 44
   first_review_median_hours: 1.5
   over_24h_count: 6
   multi_fix_count: 16
   multi_fix_percent: 36
-  re_review_median_hours: 0.95
+  avg_rounds: 1.2
+  re_review_median_hours: 0.95   # after-fix re-review: first commit after a review -> next human review
+  re_review_sample: 42
 # TODO: set to true only after `--compare-baseline` shows the definitions in
 # tools/weekly_metrics.py reproduce the baseline. While false, the Slack message says
 # the definitions are not verified against the baseline.
