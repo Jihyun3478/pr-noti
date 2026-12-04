@@ -215,7 +215,6 @@ def validate_findings(data, info):
     return valid, {"candidates": len(raw), "invalid": len(raw) - len(valid)}
 
 
-_FENCE_OPEN_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*\n?")
 _FINDINGS_KEY_RE = re.compile(r'"findings"\s*:\s*\[')
 
 
@@ -226,8 +225,8 @@ def salvage_findings(text):
     is incomplete or malformed, so a half-written finding is never used. Whatever is returned
     still goes through validate_findings like any other candidate.
     """
-    stripped = _FENCE_OPEN_RE.sub("", text.strip(), count=1)
-    start = _FINDINGS_KEY_RE.search(stripped)
+    stripped = text.strip()
+    start = _FINDINGS_KEY_RE.search(stripped)  # found past any ```json fence as well
     if not start:
         return []
     decoder = json.JSONDecoder()
