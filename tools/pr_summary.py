@@ -12,7 +12,7 @@ import os
 import sys
 
 from tools.common import github, llm, settings, slack, usage
-from tools.common.diffparse import docs_or_config_only, filter_for_llm, truncate_for_llm
+from tools.common.diffparse import docs_or_config_only, filter_for_llm, render_for_llm
 from tools.common.github import GitHubError
 from tools.common.llm import LLMError
 from tools.common.slack import SlackError, escape_mrkdwn
@@ -91,7 +91,10 @@ def summarize(pr, files):
     if not reviewable and not (pr.get("body") or "").strip():
         usage.record_skip("pr_summary", "nothing_to_summarize")
         return None
-    system, user = build_prompt(pr, truncate_for_llm(reviewable, MAX_DIFF_CHARS))
+    diff_text, _ = render_for_llm(
+        reviewable, MAX_DIFF_CHARS, settings.diff_priority_tiers(), "pr_summary",
+        filtered_out=len(files) - len(reviewable))
+    system, user = build_prompt(pr, diff_text)
     try:
         data = llm.call_json(
             system, user, ["what_changed", "why", "review_focus"], max_tokens=LLM_MAX_TOKENS

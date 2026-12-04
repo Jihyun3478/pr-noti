@@ -687,3 +687,54 @@ def test_cli_flushes_usage_even_when_the_run_fails(env, monkeypatch, capsys):
     monkeypatch.setattr(github, "get_pr", lambda r, p: (_ for _ in ()).throw(GitHubError("HTTP 500", status_code=500)))
     assert pr_summary.main(["--repo", REPO, "--pr", "12", "--dry-run"]) == 1
     assert flushed == [(REPO, 12, "pr_summary", False), (REPO, 12, "pr_summary", True)]
+
+
+# ---- pr_summary uses the same prioritised, listed diff as ai_review -----------------
+
+import re  # noqa: E402
+
+from tests.pr1_fixture import pr1_files  # noqa: E402
+
+
+def summary_prompt(env, files):
+    env.files = files
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    return env.llm_calls[0]["user"]
+
+
+def test_pr1_shaped_summary_prompt_puts_tools_before_tests_and_lists_all_files(env):
+    prompt = summary_prompt(env, pr1_files())
+    section = prompt.split("Changed files (diff):\n<<<\n", 1)[1]
+    head = section.split("### ", 1)[0]
+    order = re.findall(r"^### (.+?) \(", section, re.M)
+    assert "tools/common/llm.py" in order
+    source = [n for n in order if n.startswith("tools/")]
+    assert order[:len(source)] == source
+    assert "Changed files (26 total" in head and head.count("\n- ") == 26
+    assert "일부 파일의 diff가 생략됨. 생략된 파일은 근거 없이 판단하지 말 것." in head
+    assert head.count("[생략]") == 26 - len(order)
+
+
+def test_summary_prompt_is_the_same_for_any_file_order(env):
+    forward = summary_prompt(env, pr1_files())
+    env.llm_calls.clear()
+    assert summary_prompt(env, list(reversed(pr1_files()))) == forward
+
+
+def test_summary_prompt_omits_nothing_for_a_small_pr(env):
+    prompt = summary_prompt(env, FILES[:1])
+    assert "Changed files (1 total" in prompt and "- src/CartService.java (+30 -5) [포함]" in prompt
+    assert "[생략]" not in prompt and "diff가 생략됨" not in prompt
+
+
+def test_summary_prompt_mentions_filtered_files_by_count_only(env):
+    prompt = summary_prompt(env, FILES)          # one lockfile among two files
+    assert "1 file(s) such as lockfiles or binaries were filtered out" in prompt
+    assert "package-lock.json" not in prompt
+
+
+def test_summary_log_has_counts_but_no_paths(env, capsys):
+    summary_prompt(env, pr1_files())
+    err = capsys.readouterr().err
+    assert re.search(r"\[pr_summary\] diff budget: included \d+ file\(s\), omitted \d+", err)
+    assert "llm.py" not in err

@@ -783,3 +783,88 @@ def test_cli_no_findings_still_records_the_head_and_a_second_run_skips(http):
     (method2, url2, body2), = record2["usage_writes"]
     assert method2 == "PATCH" and url2.endswith("/issues/comments/77")  # counters, one comment
     assert '"same_head":1' in body2 and '"calls":1' in body2
+
+
+# ---- diff budget order on a PR shaped like PR #1 (26 files, alphabetical) -----------
+
+from tests.pr1_fixture import pr1_files  # noqa: E402
+from tools.common import settings  # noqa: E402
+
+
+def diff_order(prompt):
+    return re.findall(r"^### (.+?) \(", prompt, re.M)
+
+
+def prompt_for(env, files=None):
+    env.files = files if files is not None else pr1_files()
+    env.llm_result = {"findings": []}
+    run()
+    return env.llm_calls[0]["user"]
+
+
+def test_source_files_are_included_before_test_files_and_llm_py_is_not_dropped(env):
+    order = diff_order(prompt_for(env))
+    assert "tools/common/llm.py" in order
+    source = [n for n in order if n.startswith("tools/")]
+    assert order[:len(source)] == source                    # every source file comes first
+    assert order[0] == "tools/pr_summary.py"                # the biggest change (+119 -16)
+    if any(n.startswith("tests/") for n in order):          # tests only get what the sources left
+        assert len(source) == sum(1 for f in pr1_files() if f["filename"].startswith("tools/"))
+
+
+def test_the_prompt_starts_with_the_full_file_list_and_marks_omitted_files(env):
+    prompt = prompt_for(env)
+    section = prompt.split("Changed files (diff):\n<<<\n", 1)[1]
+    head = section.split("### ", 1)[0]
+    assert "Changed files (26 total" in head
+    assert head.count("\n- ") == 26                                  # every file, in or out
+    assert "- tools/common/llm.py (+57 -19) [포함]" in head or "- tools/common/llm.py (+57 -19) [일부 잘림]" in head
+    assert "[생략]" in head
+    assert "일부 파일의 diff가 생략됨. 생략된 파일은 근거 없이 판단하지 말 것." in head
+    listed = re.findall(r"^- (\S+) ", head, re.M)
+    assert sorted(listed) == sorted(f["filename"] for f in pr1_files())
+    assert head.count("[생략]") == 26 - len(diff_order(prompt))
+
+
+def test_the_same_pr_always_gives_the_same_prompt(env):
+    forward = prompt_for(env)
+    env.llm_calls.clear()
+    reverse = prompt_for(env, list(reversed(pr1_files())))
+    assert reverse == forward
+
+
+def test_nothing_is_omitted_when_the_budget_is_big_enough(env, monkeypatch):
+    monkeypatch.setattr(ar, "MAX_DIFF_CHARS", 1_000_000)
+    prompt = prompt_for(env)
+    assert len(diff_order(prompt)) == 26
+    assert "[생략]" not in prompt and "diff가 생략됨" not in prompt
+
+
+def test_changing_the_tier_config_changes_the_order(env, monkeypatch, tmp_path):
+    before = diff_order(prompt_for(env))
+    config = tmp_path / "llm.yml"
+    config.write_text("diff_priority_tiers:\n  - name: tests\n    paths: ['tests/*']\n"
+                      "  - name: rest\n    paths: ['*']\n", encoding="utf-8")
+    monkeypatch.setattr(settings, "CONFIG_PATH", config)
+    env.llm_calls.clear()
+    after = diff_order(prompt_for(env))
+    assert before[0].startswith("tools/") and after[0].startswith("tests/")
+    assert before != after
+
+
+def test_the_budget_and_the_per_file_cap_are_unchanged(env):
+    assert ar.MAX_DIFF_CHARS == 40_000
+    prompt = prompt_for(env)
+    section = prompt.split("Changed files (diff):\n<<<\n", 1)[1].rsplit("\n>>>", 1)[0]
+    diffs = "### " + section.split("### ", 1)[1]
+    assert len(diffs) <= 40_000
+    blocks = re.split(r"(?m)^(?=### )", diffs)
+    assert max(len(b) for b in blocks if b) <= 20_000 + 200
+
+
+def test_the_log_has_counts_but_no_paths(env, capsys):
+    prompt_for(env)
+    err = capsys.readouterr().err
+    included = len(diff_order(env.llm_calls[0]["user"]))
+    assert "[ai_review] diff budget: included {} file(s), omitted {}".format(included, 26 - included) in err
+    assert "llm.py" not in err and "pr_summary" not in err

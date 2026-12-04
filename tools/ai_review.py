@@ -22,9 +22,9 @@ import re
 import sys
 from pathlib import Path
 
-from tools.common import github, llm, usage
+from tools.common import github, llm, settings, usage
 from tools.common.diffparse import (
-    docs_or_config_only, filter_for_llm, parse_patch, truncate_for_llm,
+    docs_or_config_only, filter_for_llm, parse_patch, render_for_llm,
 )
 from tools.common.github import GitHubError
 from tools.common.llm import LLMError
@@ -371,8 +371,10 @@ def run(repo, pr_number, dry_run=False, force=False):
         return 0
 
     rules = RULES_PATH.read_text(encoding="utf-8")
+    diff_text, _ = render_for_llm(files, MAX_DIFF_CHARS, settings.diff_priority_tiers(),
+                                  "ai_review", filtered_out=len(pr_files) - len(files))
     system, user = build_prompt(
-        pr, rules, truncate_for_llm(files, MAX_DIFF_CHARS),
+        pr, rules, diff_text,
         github.list_review_comments(repo, pr_number))
     raw = llm.call_json(system, user, ["findings"], max_tokens=LLM_MAX_TOKENS)
     usage.note_head(head_sha)

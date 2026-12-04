@@ -322,3 +322,11 @@ def test_truncate_for_llm_keeps_its_old_behaviour_and_order():
     files = [sized("z.py", 1), sized("a.py", 1)]
     out = truncate_for_llm(files, 10_000)
     assert out.index("### z.py") < out.index("### a.py")        # given order, no sorting
+
+
+def test_render_applies_the_priority_order_to_the_list_and_the_diffs():
+    files = [sized("README.md", 99), sized("tests/t.py", 50), sized("tools/a.py", 1)]  # worst first
+    text, _ = render_for_llm(files, 10_000, TIERS)
+    head = text.split("### ", 1)[0]
+    assert head.index("tools/a.py") < head.index("tests/t.py") < head.index("README.md")
+    assert text.index("### tools/a.py") < text.index("### tests/t.py") < text.index("### README.md")
