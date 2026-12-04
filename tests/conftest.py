@@ -80,10 +80,12 @@ def secrets_env(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def fresh_llm_usage():
-    from tools.common import llm
+    from tools.common import llm, usage
     llm.reset_usage()
+    usage.reset()
     yield
     llm.reset_usage()
+    usage.reset()
 
 
 @pytest.fixture(autouse=True)

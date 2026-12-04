@@ -11,8 +11,8 @@ import argparse
 import os
 import sys
 
-from tools.common import github, llm, slack
-from tools.common.diffparse import filter_for_llm, truncate_for_llm
+from tools.common import github, llm, slack, usage
+from tools.common.diffparse import docs_or_config_only, filter_for_llm, truncate_for_llm
 from tools.common.github import GitHubError
 from tools.common.llm import LLMError
 from tools.common.slack import SlackError, escape_mrkdwn
@@ -24,6 +24,12 @@ MAX_WHAT_CHARS = 400
 MAX_WHY_CHARS = 300
 MAX_FOCUS_CHARS = 200
 LLM_MAX_TOKENS = 600
+
+# Shown instead of a summary when the LLM is deliberately not called.
+SKIP_NOTES = {
+    "bot_author": "봇이 만든 PR이라 AI 요약을 생략했습니다.",
+    "docs_config_only": "문서/설정 파일만 변경되어 AI 요약을 생략했습니다.",
+}
 
 SYSTEM_PROMPT = (
     "You summarize a GitHub pull request for its reviewers. "
@@ -83,6 +89,7 @@ def summarize(pr, files):
     """Ask the LLM for a summary. Returns None when there is nothing to summarize or the output is unusable."""
     reviewable = filter_for_llm(files, "pr_summary")
     if not reviewable and not (pr.get("body") or "").strip():
+        usage.record_skip("pr_summary", "nothing_to_summarize")
         return None
     system, user = build_prompt(pr, truncate_for_llm(reviewable, MAX_DIFF_CHARS))
     try:
@@ -98,7 +105,7 @@ def summarize(pr, files):
     return summary
 
 
-def build_message(pr, stats, summary):
+def build_message(pr, stats, summary, skip_reason=None):
     """Return (fallback_text, blocks). All user-facing strings are Korean."""
     number = pr["number"]
     title = escape_mrkdwn(pr.get("title", ""))
@@ -127,8 +134,8 @@ def build_message(pr, stats, summary):
             blocks.append({"type": "section", "text": {
                 "type": "mrkdwn", "text": "*리뷰어가 먼저 볼 곳*\n" + bullets}})
     else:
-        blocks.append({"type": "context", "elements": [
-            {"type": "mrkdwn", "text": "요약을 생성하지 못해 변경 규모만 표시합니다."}]})
+        note = SKIP_NOTES.get(skip_reason, "요약을 생성하지 못해 변경 규모만 표시합니다.")
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": note}]})
 
     fallback = "새 PR #{}: {} ({})".format(number, title, escape_mrkdwn(author))
     return fallback, blocks
@@ -144,6 +151,7 @@ def run(repo, pr_number, dry_run=False, channel=None):
     pr = github.get_pr(repo, pr_number)
     if pr.get("draft"):
         print("[pr_summary] PR #{} is a draft; nothing to do".format(pr_number))
+        usage.record_skip("pr_summary", "draft")
         return 0
 
     head_sha = pr["head"]["sha"]
@@ -152,12 +160,24 @@ def run(repo, pr_number, dry_run=False, channel=None):
     if thread_ts and state.get("summarized_sha") == head_sha:
         print("[pr_summary] PR #{} head {} already summarized; skipping".format(
             pr_number, head_sha[:7]))
+        usage.record_skip("pr_summary", "same_head")
         return 0
 
-    files = github.list_pr_files(repo, pr_number)
+    skip = "bot_author" if usage.is_bot_author(pr) else None
+    files = None
+    if not (skip and thread_ts):  # a skipped PR with a thread needs nothing from GitHub
+        files = github.list_pr_files(repo, pr_number)
+        if not skip and docs_or_config_only(files):
+            skip = "docs_config_only"
+    if skip:
+        usage.record_skip("pr_summary", skip)
+        if thread_ts:
+            return 0  # the root message already exists; there is nothing new to say
+        summary = None
+    else:
+        summary = summarize(pr, files)
     stats = compute_stats(files)
-    summary = summarize(pr, files)
-    text, blocks = build_message(pr, stats, summary)
+    text, blocks = build_message(pr, stats, summary, skip)
 
     if thread_ts:
         return _refresh_root(repo, pr_number, state, channel, head_sha, summary, text, blocks,

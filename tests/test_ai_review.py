@@ -676,3 +676,54 @@ def test_reviewable_files_logs_excluded_count_without_paths(capsys):
     err = capsys.readouterr().err
     assert "[ai_review] excluded 2 of 3 file(s) from LLM input (lockfile=1, snapshot=1)" in err
     assert "yarn.lock" not in err
+
+
+# ---- skipped before the LLM (token saving) ---------------------------------
+
+from tools.common import usage  # noqa: E402
+
+
+def skipped():
+    return [r["reason"] for r in usage.skip_records()]
+
+
+def test_bot_authored_pr_is_skipped_even_with_force(env):
+    env.pr["user"] = {"login": "dependabot[bot]", "type": "Bot"}
+    run(force=True)
+    assert nothing_happened(env) and env.log == ["get_pr"]
+    assert skipped() == ["bot_author"]
+
+
+def test_docs_and_config_only_pr_is_skipped_before_the_llm(env):
+    env.files = [
+        {"filename": "README.md", "status": "modified", "additions": 1, "deletions": 0,
+         "patch": "@@ -1 +1,2 @@\n a\n+b"},
+        {"filename": "app.yml", "status": "modified", "additions": 1, "deletions": 0,
+         "patch": "@@ -1 +1,2 @@\n a\n+b"},
+    ]
+    run()
+    assert nothing_happened(env) and env.llm_calls == []
+    assert skipped() == ["docs_config_only"]
+
+
+def test_skip_reasons_are_recorded_for_draft_label_and_member_checks(env):
+    for override in ({"draft": True}, {"labels": [{"name": "skip-ai"}]}, {"author_association": "NONE"}):
+        e = dict(env.pr)
+        env.pr.update(override)
+        run()
+        env.pr.clear()
+        env.pr.update(e)
+    assert skipped() == ["draft", "skip_label", "non_member"]
+
+
+def test_existing_review_is_recorded_as_a_skip(env):
+    env.reviews = [ai_review_body()]
+    run()
+    assert skipped() == ["already_reviewed"]
+
+
+def test_a_pr_that_mixes_code_and_docs_is_reviewed(env):
+    env.files = FILES + [{"filename": "README.md", "status": "modified", "additions": 1,
+                          "deletions": 0, "patch": "@@ -1 +1,2 @@\n a\n+b"}]
+    run()
+    assert len(env.llm_calls) == 1 and skipped() == []

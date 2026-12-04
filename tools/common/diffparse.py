@@ -120,6 +120,43 @@ def is_reviewable(path):
     return exclusion_reason(path) is None
 
 
+_DOC_EXTENSIONS = (".md", ".mdx", ".txt", ".rst", ".adoc")
+_CONFIG_EXTENSIONS = (
+    ".yml", ".yaml", ".json", ".toml", ".ini", ".cfg", ".conf", ".properties",
+)
+_DOC_CONFIG_NAMES = {
+    "license", "licence", "notice", "codeowners", ".gitignore", ".gitattributes",
+    ".editorconfig", ".dockerignore", ".env.example",
+}
+_DOC_CONFIG_DIRS = {"docs", "doc", ".github"}
+
+
+def is_docs_or_config(path):
+    """True for documentation and plain configuration files (no executable logic).
+
+    XML and SQL are deliberately not listed: MyBatis mappers and migrations are code.
+    """
+    lowered = path.lower()
+    parts = lowered.split("/")
+    name = parts[-1]
+    if name in _DOC_CONFIG_NAMES:
+        return True
+    if any(part in _DOC_CONFIG_DIRS for part in parts[:-1]):
+        return True
+    return name.endswith(_DOC_EXTENSIONS) or name.endswith(_CONFIG_EXTENSIONS)
+
+
+def docs_or_config_only(files):
+    """True when the PR changes files, every one of them docs/config or LLM-excluded, and
+    at least one is docs/config (a lockfile-only PR is not 'docs')."""
+    names = [entry.get("filename", "") for entry in files]
+    if not names:
+        return False
+    flags = [is_docs_or_config(name) for name in names]
+    return any(flags) and all(
+        flag or exclusion_reason(name) is not None for flag, name in zip(flags, names))
+
+
 def filter_for_llm(files, tag="diffparse"):
     """Split GitHub files-API entries into those the LLM may see and the rest.
 

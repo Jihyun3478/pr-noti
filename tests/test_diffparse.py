@@ -1,7 +1,8 @@
 import pytest
 
 from tools.common.diffparse import (
-    exclusion_reason, filter_for_llm, is_reviewable, parse_patch, truncate_for_llm,
+    docs_or_config_only, exclusion_reason, filter_for_llm, is_docs_or_config, is_reviewable,
+    parse_patch, truncate_for_llm,
 )
 
 MULTI_HUNK = """\
@@ -157,3 +158,29 @@ def test_filter_for_llm_logs_counts_by_category_but_no_paths(capsys):
 def test_filter_for_llm_is_silent_when_nothing_is_excluded(capsys):
     assert len(filter_for_llm([_file("src/A.java", "+x")], "t")) == 1
     assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("path", [
+    "README.md", "docs/guide/setup.txt", "src/main/resources/application.yml",
+    "application.properties", "package.json", ".github/workflows/ci.yml", "LICENSE",
+    "a/b/settings.TOML", ".gitignore", ".env.example",
+])
+def test_docs_and_config_files(path):
+    assert is_docs_or_config(path) is True
+
+
+@pytest.mark.parametrize("path", [
+    "src/App.java", "mapper/OrderMapper.xml", "db/V3__add_column.sql", "Dockerfile",
+    "scripts/deploy.sh", "src/main/resources/schema.sql", "tools/readme_parser.py",
+])
+def test_code_like_files_are_not_docs_or_config(path):
+    assert is_docs_or_config(path) is False
+
+
+def test_docs_or_config_only_rules():
+    mk = lambda *names: [{"filename": n} for n in names]  # noqa: E731
+    assert docs_or_config_only(mk("README.md", "app.yml")) is True
+    assert docs_or_config_only(mk("README.md", "yarn.lock", "logo.png")) is True  # excluded files don't count
+    assert docs_or_config_only(mk("README.md", "src/App.java")) is False
+    assert docs_or_config_only(mk("yarn.lock")) is False  # no docs/config at all
+    assert docs_or_config_only([]) is False

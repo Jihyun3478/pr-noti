@@ -524,3 +524,80 @@ def test_llm_is_called_with_the_summary_cap(env, monkeypatch):
                         lambda *a, **k: seen.append(k.get("max_tokens")) or GOOD_LLM)
     pr_summary.run(REPO, 12, channel=CHANNEL)
     assert seen == [pr_summary.LLM_MAX_TOKENS]
+
+
+# ---- skipped before the LLM (token saving) ---------------------------------
+
+from tools.common import usage  # noqa: E402
+
+DOC_FILES = [
+    {"filename": "README.md", "status": "modified", "additions": 3, "deletions": 1, "patch": "@@ -1 +1 @@\n+x"},
+    {"filename": "config/app.yml", "status": "modified", "additions": 2, "deletions": 0, "patch": "@@ -1 +1 @@\n+y"},
+    {"filename": "package-lock.json", "status": "modified", "additions": 50, "deletions": 5, "patch": "@@ -1 +1 @@\n+z"},
+]
+BOT_USER = {"login": "dependabot[bot]", "type": "Bot", "html_url": "https://github.com/apps/dependabot"}
+
+
+def skipped():
+    return [(r["tool"], r["reason"]) for r in usage.skip_records()]
+
+
+def test_draft_is_recorded_as_a_skip(env):
+    env.pr = make_pr(draft=True)
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == [] and skipped() == [("pr_summary", "draft")]
+
+
+def test_same_head_is_recorded_as_a_skip(env):
+    env.state = thread_state(summarized_sha=HEAD_SHA)
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == [] and skipped() == [("pr_summary", "same_head")]
+
+
+def test_bot_pr_gets_a_size_only_root_message_without_calling_the_llm(env):
+    env.pr = make_pr(user=BOT_USER)
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == []
+    (posted,) = env.posted
+    text = message_text(posted)
+    assert "봇이 만든 PR이라 AI 요약을 생략했습니다." in text and "파일 2개 · +430 / -105" in text
+    assert "요약을 생성하지 못해" not in text  # a deliberate skip is not reported as a failure
+    assert "summarized_sha" not in env.state_writes[0]
+    assert skipped() == [("pr_summary", "bot_author")]
+
+
+def test_bot_detected_by_login_suffix_alone(env):
+    env.pr = make_pr(user={"login": "renovate[bot]"})
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == [] and skipped() == [("pr_summary", "bot_author")]
+
+
+def test_bot_pr_with_an_existing_thread_does_nothing_at_all(env):
+    env.pr = make_pr(user=BOT_USER)
+    env.state = thread_state()
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == [] and env.posted == [] and env.updated == [] and env.state_writes == []
+    assert "list_pr_files" not in env.calls
+
+
+def test_docs_and_config_only_pr_skips_the_llm_even_with_a_lockfile(env):
+    env.files = DOC_FILES
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == []
+    (posted,) = env.posted
+    assert "문서/설정 파일만 변경되어 AI 요약을 생략했습니다." in message_text(posted)
+    assert "파일 3개 · +55 / -6" in message_text(posted)
+    assert skipped() == [("pr_summary", "docs_config_only")]
+
+
+def test_docs_only_pr_with_a_thread_is_left_alone(env):
+    env.files = DOC_FILES
+    env.state = thread_state()
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == [] and env.posted == [] and env.updated == [] and env.state_writes == []
+
+
+def test_pr_with_code_among_docs_is_still_summarized(env):
+    env.files = DOC_FILES + [FILES[0]]
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert len(env.llm_calls) == 1 and skipped() == []

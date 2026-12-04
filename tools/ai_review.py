@@ -22,8 +22,10 @@ import re
 import sys
 from pathlib import Path
 
-from tools.common import github, llm
-from tools.common.diffparse import filter_for_llm, parse_patch, truncate_for_llm
+from tools.common import github, llm, usage
+from tools.common.diffparse import (
+    docs_or_config_only, filter_for_llm, parse_patch, truncate_for_llm,
+)
 from tools.common.github import GitHubError
 from tools.common.llm import LLMError
 
@@ -320,13 +322,19 @@ def has_ai_review(reviews):
 
 
 def skip_reason(pr):
-    """Reason to skip before any LLM cost, or None. --force never overrides these."""
+    """(code, message) for a reason to skip before any LLM cost, or None.
+
+    --force never overrides these.
+    """
     if pr.get("draft"):
-        return "the PR is a draft"
+        return "draft", "the PR is a draft"
     if SKIP_LABEL in {(label.get("name") or "").casefold() for label in pr.get("labels") or []}:
-        return "the PR has the `{}` label".format(SKIP_LABEL)
+        return "skip_label", "the PR has the `{}` label".format(SKIP_LABEL)
+    if usage.is_bot_author(pr):
+        return "bot_author", "the PR was opened by a bot"
     if pr.get("author_association") not in MEMBER_ASSOCIATIONS:
-        return "the PR author is not a repository member ({})".format(pr.get("author_association"))
+        return "non_member", "the PR author is not a repository member ({})".format(
+            pr.get("author_association"))
     return None
 
 
@@ -334,17 +342,25 @@ def run(repo, pr_number, dry_run=False, force=False):
     pr = github.get_pr(repo, pr_number)
     reason = skip_reason(pr)
     if reason:
-        print("[ai_review] PR #{}: skipping, {}".format(pr_number, reason))
+        print("[ai_review] PR #{}: skipping, {}".format(pr_number, reason[1]))
+        usage.record_skip("ai_review", reason[0])
         return 0
     if not force and has_ai_review(github.list_reviews(repo, pr_number)):
         print("[ai_review] PR #{} already has an [AI P1] review; skipping (use --force)".format(
             pr_number))
+        usage.record_skip("ai_review", "already_reviewed")
         return 0
 
     head_sha = pr["head"]["sha"]  # every line number below refers to this commit
-    info, files = reviewable_files(github.list_pr_files(repo, pr_number))
+    pr_files = github.list_pr_files(repo, pr_number)
+    if docs_or_config_only(pr_files):
+        print("[ai_review] PR #{}: only docs/config files changed; skipping".format(pr_number))
+        usage.record_skip("ai_review", "docs_config_only")
+        return 0
+    info, files = reviewable_files(pr_files)
     if not info:
         print("[ai_review] PR #{}: no reviewable added lines; nothing to do".format(pr_number))
+        usage.record_skip("ai_review", "no_reviewable_lines")
         return 0
 
     rules = RULES_PATH.read_text(encoding="utf-8")
