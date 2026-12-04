@@ -417,7 +417,14 @@ def run(repo, pr_number, dry_run=False, force=False):
         print("[ai_review] PR #{}: only docs/config files changed; skipping".format(pr_number))
         usage.record_skip("ai_review", "docs_config_only")
         return 0
-    info, files = reviewable_files(pr_files, filters["exclude_extra"])
+    allowed = filter_for_llm(pr_files, "ai_review", filters["exclude_extra"])
+    if not allowed:
+        # Every file was excluded: there is no diff to show the LLM, so do not call it.
+        print("[ai_review] PR #{}: LLM call skipped: no_reviewable_diff".format(pr_number),
+              file=sys.stderr)
+        usage.record_skip("ai_review", "no_reviewable_diff")
+        return 0
+    info, files = reviewable_files(allowed)  # already filtered once; no second exclusion log
     if not info:
         print("[ai_review] PR #{}: no reviewable added lines; nothing to do".format(pr_number))
         usage.record_skip("ai_review", "no_reviewable_lines")

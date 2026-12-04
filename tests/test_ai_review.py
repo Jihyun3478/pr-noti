@@ -1379,3 +1379,67 @@ def test_an_exempt_file_is_not_excluded_from_the_prompt_just_because_of_its_name
     env.llm_result = {"findings": []}
     run()
     assert "SERVER_PORT_9090_MARKER" in env.llm_calls[0]["user"]
+
+
+# ---- no diff left after the exclusions: no LLM call -----------------------------------
+
+def p_file(name):
+    return file(name, "@@ -1,2 +1,3 @@\n a\n+AI_MARKER\n b")
+
+
+AI_NO_DIFF_CASES = [
+    ("builtin-excluded-only", [p_file("yarn.lock"), p_file("logo.png")], ""),
+    ("extra-excluded-only", [p_file("db/V1.sql"), p_file("legacy/a.py")],
+     "diff_exclude_extra_globs: ['db/*', 'legacy/*']\n"),
+    ("exempt-and-extra-excluded", [p_file("src/main/resources/application.yaml")],
+     "skip_exempt_globs: ['*application*.yaml']\ndiff_exclude_extra_globs: ['*application*.yaml']\n"),
+    ("mixed-builtin-and-extra", [p_file("yarn.lock"), p_file("db/V1.sql")],
+     "diff_exclude_extra_globs: ['db/*']\n"),
+]
+
+
+@pytest.mark.parametrize("case", AI_NO_DIFF_CASES, ids=[c[0] for c in AI_NO_DIFF_CASES])
+def test_no_llm_call_when_every_file_is_excluded(env, monkeypatch, tmp_path, case):
+    _, files, config = case
+    config_file(monkeypatch, tmp_path, config)
+    env.files = files
+    run()
+    assert nothing_happened(env) and env.log == ["get_pr", "comments"][:1] + env.log[1:]
+    assert skipped() == ["no_reviewable_diff"]
+
+
+def test_files_that_remain_but_have_no_added_line_keep_their_own_reason(env):
+    env.files = [file("src/D.java", "@@ -1,2 +1,1 @@\n-a\n b")]      # a deletion-only change
+    run()
+    assert nothing_happened(env) and skipped() == ["no_reviewable_lines"]
+
+
+def test_the_no_diff_skip_logs_counts_only(env, monkeypatch, tmp_path, capsys):
+    config_file(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['secretdir/*']\n")
+    env.files = [p_file("secretdir/Hidden.java"), p_file("yarn.lock")]
+    run()
+    out, err = capsys.readouterr()
+    assert "[ai_review] LLM call skipped: no_reviewable_diff" in err
+    assert "excluded 2 of 2 file(s) from LLM input (extra=1, lockfile=1)" in err
+    for text in (out, err):
+        assert "secretdir" not in text and "Hidden" not in text and "yarn.lock" not in text
+
+
+def test_nothing_is_written_when_no_diff_is_left(env, monkeypatch, tmp_path):
+    config_file(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['db/*']\n")
+    env.files = [p_file("db/V1.sql")]
+    run()
+    assert env.created == [] and env.llm_calls == [] and "llm" not in env.log
+
+
+def test_the_no_diff_reason_reaches_the_usage_comment(http, capsys):
+    record = {}
+    e2e_handler(http, record)
+    inner = http.handler
+    http.handler = lambda call: (FakeResponse(200, [{
+        "filename": "yarn.lock", "status": "modified", "additions": 1, "deletions": 0,
+        "patch": "@@ -1 +1,2 @@\n a\n+b"}]) if call["url"].endswith("/pulls/12/files") else inner(call))
+    assert ar.main(["--repo", REPO, "--pr", "12"]) == 0
+    assert not any("anthropic" in c["url"] for c in http.calls)
+    (_, _, body), = record["usage_writes"]
+    assert '"no_reviewable_diff":1' in body and '"calls":0' in body and '"skipped":1' in body
