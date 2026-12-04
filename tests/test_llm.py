@@ -8,9 +8,10 @@ from tools.common import llm
 from tools.common.llm import LLMError
 
 
-def reply(text, input_tokens=11, output_tokens=22):
+def reply(text, input_tokens=11, output_tokens=22, stop_reason="end_turn"):
     return FakeResponse(200, {
         "content": [{"type": "text", "text": text}],
+        "stop_reason": stop_reason,
         "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
     })
 
@@ -204,3 +205,72 @@ def test_output_caps_are_small_and_named():
         assert 0 < cap <= 4000
     from tools.common import settings
     assert settings.ai_review_limits()["max_findings"] == 3     # from config/llm.yml
+
+
+# ---- stop_reason / truncation -------------------------------------------------------
+
+def test_the_stop_reason_is_logged_for_every_call(http, capsys):
+    http.queue(reply('{"a": 1}', stop_reason="end_turn"))
+    llm.call_json("s", "u", ["a"], max_tokens=100)
+    assert "stop_reason=end_turn" in capsys.readouterr().err
+
+
+def test_a_missing_or_odd_stop_reason_is_logged_as_unknown(http, capsys):
+    http.queue(FakeResponse(200, {"content": [{"type": "text", "text": '{"a": 1}'}]}))
+    http.queue(FakeResponse(200, {"content": [{"type": "text", "text": '{"a": 1}'}],
+                                  "stop_reason": "x; rm -rf /"}))
+    llm.call_json("s", "u", ["a"], max_tokens=100)
+    llm.call_json("s", "u", ["a"], max_tokens=100)
+    assert capsys.readouterr().err.count("stop_reason=unknown") == 2
+
+
+def test_a_normal_answer_is_not_marked_truncated(http):
+    http.queue(reply('{"a": 1}'))
+    result = llm.call_json("s", "u", ["a"], max_tokens=100)
+    assert result == {"a": 1} and result.truncated is False and isinstance(result, dict)
+
+
+def test_complete_json_that_stopped_at_max_tokens_is_returned_and_marked(http, capsys):
+    http.queue(reply('{"a": 1}', output_tokens=100, stop_reason="max_tokens"))
+    result = llm.call_json("s", "u", ["a"], max_tokens=100)
+    assert result == {"a": 1} and result.truncated is True
+    assert "stop_reason=max_tokens" in capsys.readouterr().err
+
+
+def test_cut_off_json_raises_llm_truncated_with_the_partial_text(http):
+    http.queue(reply('{"findings": [{"path": "a", "li', stop_reason="max_tokens"))
+    with pytest.raises(llm.LLMTruncated) as exc_info:
+        llm.call_json("s", "u", ["findings"], max_tokens=100)
+    assert exc_info.value.text == '{"findings": [{"path": "a", "li'
+    assert isinstance(exc_info.value, LLMError)           # old handlers still catch it
+    assert '"path"' not in str(exc_info.value)              # the text is not in the message
+    assert len(http.calls) == 1                             # never re-asked
+
+
+def test_complete_json_missing_a_key_at_max_tokens_is_truncated_not_a_format_error(http):
+    http.queue(reply('{"b": 1}', stop_reason="max_tokens"))
+    with pytest.raises(llm.LLMTruncated):
+        llm.call_json("s", "u", ["a"], max_tokens=100)
+
+
+def test_the_same_garbage_without_max_tokens_stays_a_plain_error(http):
+    http.queue(reply('{"findings": [{"path": "a", "li', stop_reason="end_turn"))
+    with pytest.raises(LLMError, match="not valid JSON") as exc_info:
+        llm.call_json("s", "u", ["findings"], max_tokens=100)
+    assert not isinstance(exc_info.value, llm.LLMTruncated)
+
+
+def test_truncated_usage_is_still_recorded(http):
+    http.queue(reply("{cut", 9000, 2500, stop_reason="max_tokens"))
+    with pytest.raises(llm.LLMTruncated):
+        llm.call_json("s", "u", ["a"], max_tokens=2500)
+    assert [(r["input_tokens"], r["output_tokens"]) for r in llm.usage_records()] == [(9000, 2500)]
+
+
+def test_truncated_partial_text_never_reaches_stdout_or_stderr(http, capsys):
+    http.queue(reply("PARTIAL_SECRET_BODY {cut", stop_reason="max_tokens"))
+    with pytest.raises(llm.LLMTruncated):
+        llm.call_json("s", "u", ["a"], max_tokens=100)
+    out, err = capsys.readouterr()
+    assert "PARTIAL_SECRET_BODY" not in out + err
+    assert_no_secrets(out, err)

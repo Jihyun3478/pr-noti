@@ -215,6 +215,36 @@ def validate_findings(data, info):
     return valid, {"candidates": len(raw), "invalid": len(raw) - len(valid)}
 
 
+_FENCE_OPEN_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*\n?")
+_FINDINGS_KEY_RE = re.compile(r'"findings"\s*:\s*\[')
+
+
+def salvage_findings(text):
+    """The complete objects at the start of the `findings` array of a cut-off answer.
+
+    Parses object by object (json.JSONDecoder.raw_decode) and stops at the first one that
+    is incomplete or malformed, so a half-written finding is never used. Whatever is returned
+    still goes through validate_findings like any other candidate.
+    """
+    stripped = _FENCE_OPEN_RE.sub("", text.strip(), count=1)
+    start = _FINDINGS_KEY_RE.search(stripped)
+    if not start:
+        return []
+    decoder = json.JSONDecoder()
+    position, items = start.end(), []
+    while True:
+        while position < len(stripped) and stripped[position] in " \t\r\n,":
+            position += 1
+        if position >= len(stripped) or stripped[position] == "]":
+            break
+        try:
+            item, position = decoder.raw_decode(stripped, position)
+        except ValueError:
+            break  # the object that was being written when the answer was cut
+        items.append(item)
+    return items
+
+
 def log_outcome(pr_number, counts, posted=0, already_commented=0, over_cap=0, dry_run=False):
     """The one-line summary of a run's candidates (counts only: no path, title or text)."""
     print("[ai_review] PR #{}: candidates={} valid={} posted={} (dropped: invalid={}, "
@@ -399,8 +429,19 @@ def run(repo, pr_number, dry_run=False, force=False):
     system, user = build_prompt(
         pr, rules, diff_text,
         github.list_review_comments(repo, pr_number), limits)
-    raw = llm.call_json(system, user, ["findings"], max_tokens=LLM_MAX_TOKENS)
-    usage.note_head(head_sha)
+    truncated = False
+    try:
+        raw = llm.call_json(system, user, ["findings"], max_tokens=LLM_MAX_TOKENS)
+    except llm.LLMTruncated as exc:
+        # Cut off at max_tokens: keep the findings that were written completely.
+        raw, truncated = {"findings": salvage_findings(exc.text)}, True
+    else:
+        truncated = bool(getattr(raw, "truncated", False))
+        usage.note_head(head_sha)
+    if truncated:
+        kept = raw.get("findings")
+        print("[ai_review] PR #{}: LLM output was cut at max_tokens; {} complete candidate(s) "
+              "kept".format(pr_number, len(kept) if isinstance(kept, list) else 0), file=sys.stderr)
     findings, counts = validate_findings(raw, info)
     if not findings:
         print("[ai_review] PR #{}: no valid P1 candidates; no review posted".format(pr_number))

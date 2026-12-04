@@ -542,7 +542,8 @@ def test_dry_run_never_posts_even_when_a_422_would_have_happened(env):
     assert env.created == [] and len(env.create_errors) == 1  # create_review was never reached
 
 
-def e2e_handler(http, record, reviews=None, findings=None, heads=None):
+def e2e_handler(http, record, reviews=None, findings=None, heads=None, llm_text=None,
+                stop_reason="end_turn"):
     heads = list(heads or [HEAD])
     pr_calls = []
     llm_reply = {"findings": findings if findings is not None else [finding()]}
@@ -551,7 +552,9 @@ def e2e_handler(http, record, reviews=None, findings=None, heads=None):
         url, method = call["url"], call["method"]
         if "anthropic" in url:
             record["llm"] = call["json"]["messages"][0]["content"]
-            return FakeResponse(200, {"content": [{"type": "text", "text": json.dumps(llm_reply, ensure_ascii=False)}],
+            text = llm_text if llm_text is not None else json.dumps(llm_reply, ensure_ascii=False)
+            return FakeResponse(200, {"content": [{"type": "text", "text": text}],
+                                      "stop_reason": stop_reason,
                                       "usage": {"input_tokens": 3, "output_tokens": 4}})
         if method == "POST" and url.endswith("/pulls/12/reviews"):
             record["review"] = call["json"]
@@ -1069,3 +1072,106 @@ def test_four_valid_candidates_post_three_and_count_one_over_cap(env, capsys):
 
 def test_there_is_no_hardcoded_cap_left_in_the_module():
     assert not hasattr(ar, "MAX_FINDINGS")
+
+
+# ---- output cut at max_tokens: scenarios A-D (through the real llm client) ------------
+
+def two_finding_text():
+    return json.dumps({"findings": [finding(), finding(line=12, evidence="repo.save(order);",
+                                                       title="둘째 문제")]}, ensure_ascii=False)
+
+
+def first_complete_second_cut():
+    first = json.dumps(finding(), ensure_ascii=False)
+    return '{"findings": [' + first + ', {"path": "src/A.java", "line": 12, "title": "둘째", "reas'
+
+
+def cut_run(http, text, capsys, stop_reason="max_tokens", argv_extra=()):
+    record = {}
+    e2e_handler(http, record, llm_text=text, stop_reason=stop_reason)
+    code = ar.main(["--repo", REPO, "--pr", "12"] + list(argv_extra))
+    out, err = capsys.readouterr()
+    return code, record, out, err
+
+
+def test_A_cut_inside_the_first_finding_posts_nothing_and_logs_the_cut(http, capsys):
+    text = two_finding_text()[:60]
+    code, record, out, err = cut_run(http, text, capsys)
+    assert code == 0 and "review" not in record
+    assert "LLM output was cut at max_tokens; 0 complete candidate(s) kept" in err
+    assert "stop_reason=max_tokens" in err
+    assert "candidates=0 valid=0 posted=0" in err
+
+
+def test_B_first_finding_complete_then_cut_posts_the_first_one(http, capsys):
+    code, record, out, err = cut_run(http, first_complete_second_cut(), capsys)
+    assert code == 0
+    (comment,) = record["review"]["comments"]
+    assert comment["line"] == 11 and comment["body"].startswith("[AI P1]")
+    assert "1 complete candidate(s) kept" in err
+    assert "candidates=1 valid=1 posted=1" in err
+
+
+def test_C_fenced_json_cut_follows_the_same_rule(http, capsys):
+    text = "```json\n" + first_complete_second_cut()
+    code, record, out, err = cut_run(http, text, capsys)
+    assert code == 0 and len(record["review"]["comments"]) == 1
+    assert "1 complete candidate(s) kept" in err
+
+
+def test_D_complete_json_at_max_tokens_is_posted_and_the_cut_is_logged(http, capsys):
+    code, record, out, err = cut_run(http, two_finding_text(), capsys)
+    assert code == 0 and len(record["review"]["comments"]) == 2
+    assert "LLM output was cut at max_tokens; 2 complete candidate(s) kept" in err
+
+
+def test_a_salvaged_finding_still_has_to_pass_the_normal_validation(http, capsys):
+    bad = json.dumps(finding(line=999), ensure_ascii=False)             # not an added line
+    text = '{"findings": [' + bad + ', ' + json.dumps(finding(), ensure_ascii=False) + ', {"path": "x'
+    code, record, out, err = cut_run(http, text, capsys)
+    assert [c["line"] for c in record["review"]["comments"]] == [11]
+    assert "candidates=2 valid=1 posted=1 (dropped: invalid=1" in err
+
+
+def test_a_normal_answer_is_unchanged_and_logs_no_cut(http, capsys):
+    code, record, out, err = cut_run(http, two_finding_text(), capsys, stop_reason="end_turn")
+    assert code == 0 and len(record["review"]["comments"]) == 2
+    assert "cut at max_tokens" not in err
+
+
+def test_broken_json_without_a_cut_still_fails_with_exit_1(http, capsys):
+    code, record, out, err = cut_run(http, two_finding_text()[:60], capsys, stop_reason="end_turn")
+    assert code == 1 and "review" not in record
+    assert "not valid JSON" in err and "cut at max_tokens" not in err
+
+
+# ---- salvage_findings itself -----------------------------------------------------------
+
+@pytest.mark.parametrize("text,expected_count", [
+    ('{"findings": [', 0),
+    ('{"findings": [{"a": 1}, {"b": 2}]}', 2),
+    ('{"findings": [{"a": 1}, {"b": 2', 1),
+    ('{"findings": [{"a": 1},\n  {"b": 2},\n  {"c"', 2),
+    ('```json\n{"findings": [{"a": 1}, {"b"', 1),
+    ('{"findings":[{"a":1},{"b":2},', 2),
+    ('{"other": [{"a": 1}]}', 0),
+    ('', 0), ('not json at all', 0),
+    ('{"findings": [{"a": "has ] and } inside"}, {"b": ', 1),
+])
+def test_salvage_returns_only_complete_objects(text, expected_count):
+    assert len(ar.salvage_findings(text)) == expected_count
+
+
+def test_salvage_keeps_order_and_content():
+    items = ar.salvage_findings('{"findings": [{"n": 1}, {"n": 2}, {"n": 3')
+    assert items == [{"n": 1}, {"n": 2}]
+
+
+def test_salvage_stops_at_the_first_malformed_object():
+    assert ar.salvage_findings('{"findings": [{"n": 1}, {oops}, {"n": 3}]}') == [{"n": 1}]
+
+
+def test_non_object_items_are_salvaged_but_dropped_by_validation(http, capsys):
+    code, record, out, err = cut_run(http, '{"findings": [42, "text", ' + json.dumps(finding()) + ', {"p', capsys)
+    assert len(record["review"]["comments"]) == 1
+    assert "candidates=3 valid=1" in err and "invalid=2" in err
