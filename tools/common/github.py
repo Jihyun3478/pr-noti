@@ -148,6 +148,15 @@ def _pages(path, params=None):
         page_params = None  # the next URL already carries its query string
 
 
+def iter_pages(path, params=None):
+    """Yield each page of a list endpoint as a list, so callers can stop early."""
+    for resp in _pages(path, params):
+        data = resp.json()
+        if not isinstance(data, list):
+            raise GitHubError("expected a JSON list from " + path.split("?")[0])
+        yield data
+
+
 def paginate(path, params=None):
     items = []
     for resp in _pages(path, params):
@@ -197,6 +206,11 @@ def list_issue_comments(repo, pr):
 def list_review_comments(repo, pr):
     """Inline review comments of every author (humans and bots)."""
     return paginate("/repos/{}/pulls/{}/comments".format(repo, pr))
+
+
+def list_timeline(repo, pr):
+    """Timeline events of a PR (reviewed, review_requested, committed, ready_for_review, ...)."""
+    return paginate("/repos/{}/issues/{}/timeline".format(repo, pr))
 
 
 def list_reviews(repo, pr):
