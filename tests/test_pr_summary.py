@@ -360,6 +360,7 @@ def test_no_llm_call_when_nothing_to_summarize(env):
     pr_summary.run(REPO, 12, channel=CHANNEL)
     assert env.llm_calls == []
     assert len(env.posted) == 1
+    assert skipped() == [("pr_summary", "docs_config_only")]   # FILES[1] counts as config
 
 
 # ---- message safety -----------------------------------------------------
@@ -851,3 +852,80 @@ def test_the_skip_log_has_no_paths(env, capsys):
     pr_summary.run(REPO, 12, channel=CHANNEL)
     err = capsys.readouterr().err
     assert "application.yaml" not in err and "[pr_summary] LLM call skipped: docs_config_only" in err
+
+
+# ---- no diff left after the exclusions: no LLM call (no_reviewable_diff) ---------------
+
+def patch_file(name, marker="X_MARKER"):
+    return {"filename": name, "status": "modified", "additions": 3, "deletions": 1,
+            "patch": "@@ -1,2 +1,3 @@\n a\n+" + marker + "\n b"}
+
+
+# (id, files, config) - every one of them leaves zero files with a diff for the LLM
+NO_DIFF_CASES = [
+    ("builtin-excluded-only", [patch_file("yarn.lock"), patch_file("logo.png")], ""),
+    ("extra-excluded-only", [patch_file("db/V1.sql"), patch_file("legacy/a.py")],
+     "diff_exclude_extra_globs: ['db/*', 'legacy/*']\n"),
+    ("exempt-and-extra-excluded",       # in skip_exempt_globs AND diff_exclude_extra_globs
+     [patch_file("src/main/resources/application.yaml")],
+     "skip_exempt_globs: ['*application*.yaml']\ndiff_exclude_extra_globs: ['*application*.yaml']\n"),
+    ("mixed-builtin-and-extra", [patch_file("yarn.lock"), patch_file("db/V1.sql")],
+     "diff_exclude_extra_globs: ['db/*']\n"),
+]
+
+
+@pytest.mark.parametrize("case", NO_DIFF_CASES, ids=[c[0] for c in NO_DIFF_CASES])
+def test_no_llm_call_when_every_file_is_excluded_even_if_the_pr_has_a_description(
+        env, monkeypatch, tmp_path, case):
+    _, files, config = case
+    use_config(monkeypatch, tmp_path, config)
+    env.files = files
+    env.pr = make_pr(body="A long description that would otherwise be summarized.")
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == []
+    assert skipped() == [("pr_summary", "no_reviewable_diff")]
+
+
+def test_a_new_thread_gets_a_size_only_root_with_an_explicit_note(env, monkeypatch, tmp_path):
+    use_config(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['db/*']\n")
+    env.files = [patch_file("db/V1.sql")]
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    (posted,) = env.posted
+    text = message_text(posted)
+    assert "AI가 읽을 변경 내용이 없어 요약을 생략했습니다." in text
+    assert "요약을 생성하지 못해" not in text                       # not reported as a failure
+    assert "파일 1개 · +3 / -1" in text                              # the size still comes from code
+    assert env.state_writes == [{"channel": CHANNEL, "thread_ts": "1700.0001", "last_sha": HEAD_SHA}]
+
+
+def test_an_existing_thread_is_left_alone_when_nothing_is_reviewable(env, monkeypatch, tmp_path):
+    use_config(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['db/*']\n")
+    env.files = [patch_file("db/V1.sql")]
+    env.state = thread_state()
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.llm_calls == [] and env.posted == [] and env.updated == [] and env.state_writes == []
+
+
+def test_the_no_diff_skip_is_logged_with_no_paths(env, monkeypatch, tmp_path, capsys):
+    use_config(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['secretdir/*']\n")
+    env.files = [patch_file("secretdir/Hidden.java"), patch_file("yarn.lock")]
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    err = capsys.readouterr().err
+    assert "[pr_summary] LLM call skipped: no_reviewable_diff" in err
+    assert "excluded 2 of 2 file(s) from LLM input (extra=1, lockfile=1)" in err
+    assert "secretdir" not in err and "Hidden" not in err and "yarn.lock" not in err
+
+
+def test_a_pr_with_one_reviewable_file_left_is_still_summarized(env, monkeypatch, tmp_path):
+    use_config(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['db/*']\n")
+    env.files = [patch_file("db/V1.sql"), patch_file("src/A.java", "KEPT_MARKER")]
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert len(env.llm_calls) == 1 and "KEPT_MARKER" in env.llm_calls[0]["user"]
+    assert skipped() == []
+
+
+def test_no_usage_is_recorded_for_the_llm_when_it_was_not_called(env, monkeypatch, tmp_path):
+    use_config(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['db/*']\n")
+    env.files = [patch_file("db/V1.sql")]
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert llm.usage_records() == []
