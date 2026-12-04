@@ -64,7 +64,7 @@ def text(posted):
     return json.dumps(posted["blocks"], ensure_ascii=False) + posted["text"]
 
 
-# ---- normal path --------------------------------------------------------
+# ----- normal path --------------------------------------------------------
 
 def test_posts_branch_pusher_commits_file_count_and_compare_link(env):
     assert run() == 0
