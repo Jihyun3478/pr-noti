@@ -929,3 +929,123 @@ def test_no_usage_is_recorded_for_the_llm_when_it_was_not_called(env, monkeypatc
     env.files = [patch_file("db/V1.sql")]
     pr_summary.run(REPO, 12, channel=CHANNEL)
     assert llm.usage_records() == []
+
+
+# ---- emoji labels: fixed by code, identical on every path -----------------------------
+
+LABEL_EMOJI = {"작성자": "👤", "변경 규모": "📏", "무엇이 바뀌었나": "📝", "리뷰어가 먼저 볼 곳": "👀"}
+SIZE_LABELS = ("작성자", "변경 규모")          # shown even without an AI summary
+
+
+def texts(message):
+    """Every mrkdwn text of a posted/updated message (section texts, fields, context)."""
+    out = []
+    for block in message["blocks"]:
+        if "text" in block:
+            out.append(block["text"]["text"])
+        out += [f["text"] for f in block.get("fields", [])]
+        out += [e["text"] for e in block.get("elements", [])]
+    return out
+
+
+def assert_labels(message, present):
+    """`present` labels appear exactly once, as '<emoji> *<label>*\\n'; the others not at all."""
+    joined = "\n".join(texts(message))
+    for label, emoji in LABEL_EMOJI.items():
+        marker = "{} *{}*\n".format(emoji, label)
+        assert joined.count(marker) == (1 if label in present else 0), (label, joined)
+        if label not in present:
+            assert label not in joined
+        # no label is left without its emoji
+        assert joined.count("*{}*".format(label)) == joined.count(marker)
+
+
+def test_labels_on_a_normal_summary(env):
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert_labels(env.posted[0], LABEL_EMOJI)
+
+
+def test_labels_on_a_resummary_chat_update(env):
+    env.state = thread_state(summarized_sha="older-head", summarized_lines=100)
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert env.posted == []
+    assert_labels(env.updated[0], LABEL_EMOJI)
+
+
+def test_labels_on_the_llm_failure_fallback_of_a_new_thread(env):
+    env.llm_result = llm.LLMError("boom")
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert "요약을 생성하지 못해" in message_text(env.posted[0])
+    assert_labels(env.posted[0], SIZE_LABELS)
+
+
+def test_labels_on_the_llm_failure_fallback_update_of_an_existing_thread(env):
+    env.state = thread_state()
+    env.llm_result = llm.LLMError("boom")
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert "요약을 생성하지 못해" in message_text(env.updated[0])
+    assert_labels(env.updated[0], SIZE_LABELS)
+
+
+def test_labels_on_the_no_reviewable_diff_note(env, monkeypatch, tmp_path):
+    use_config(monkeypatch, tmp_path, "diff_exclude_extra_globs: ['db/*']\n")
+    env.files = [patch_file("db/V1.sql")]
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert "AI가 읽을 변경 내용이 없어" in message_text(env.posted[0])
+    assert_labels(env.posted[0], SIZE_LABELS)
+
+
+def test_labels_on_the_bot_and_docs_config_notes(env):
+    env.pr = make_pr(user=BOT_USER)
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert_labels(env.posted[0], SIZE_LABELS)
+    env.posted.clear()
+    env.pr = make_pr()
+    env.files = DOC_FILES
+    env.state = {}
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    assert "문서/설정 파일만" in message_text(env.posted[0])
+    assert_labels(env.posted[0], SIZE_LABELS)
+
+
+def test_emoji_are_literal_unicode_not_slack_shortcodes(env):
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    text = message_text(env.posted[0])
+    assert all(emoji in text for emoji in LABEL_EMOJI.values())
+    assert not re.search(r":[a-z_+0-9-]+:", "\n".join(texts(env.posted[0])).replace("https:", ""))
+
+
+def test_the_rest_of_the_message_is_unchanged_apart_from_the_emoji(env):
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    plain = "\n".join(texts(env.posted[0]))
+    for emoji in LABEL_EMOJI.values():
+        plain = plain.replace(emoji + " ", "")
+    assert "*작성자*\n<https://github.com/jihyun|jihyun>" in plain
+    assert "*변경 규모*\n파일 2개 · +430 / -105" in plain
+    assert "*무엇이 바뀌었나*\n장바구니 캐시 전략을 추가했습니다.\n\n*왜*\n조회 성능 개선" in plain
+    assert "*리뷰어가 먼저 볼 곳*\n• CartService\n• RedisConfig\n• CacheConfig" in plain
+
+
+def test_the_llm_is_not_asked_for_labels(env):
+    assert '"what_changed": string, "why": string, "review_focus"' in pr_summary.SYSTEM_PROMPT
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    prompt = env.llm_calls[0]["system"] + env.llm_calls[0]["user"]
+    assert not any(emoji in prompt for emoji in LABEL_EMOJI.values())
+    assert "작성자*" not in env.llm_calls[0]["system"]
+
+
+def test_the_emoji_do_not_count_against_the_content_caps_or_slack_limits(env):
+    env.llm_result = {"what_changed": "가" * 5000, "why": "나" * 5000,
+                      "review_focus": ["다" * 5000] * 9}
+    pr_summary.run(REPO, 12, channel=CHANNEL)
+    summary = pr_summary.validate_summary(env.llm_result)
+    assert len(summary["what_changed"]) == pr_summary.MAX_WHAT_CHARS     # content cap, label excluded
+    assert len(summary["why"]) == pr_summary.MAX_WHY_CHARS
+    assert len(summary["review_focus"]) == pr_summary.MAX_FOCUS_ITEMS
+    assert all(len(item) == pr_summary.MAX_FOCUS_CHARS for item in summary["review_focus"])
+    for text in texts(env.posted[0]):
+        assert len(text) < 3000                                           # Slack section limit
+    for block in env.posted[0]["blocks"]:
+        for field in block.get("fields", []):
+            assert len(field["text"]) < 2000                              # Slack field limit
+    assert all(len(emoji) == 1 for emoji in LABEL_EMOJI.values())         # one code point each
