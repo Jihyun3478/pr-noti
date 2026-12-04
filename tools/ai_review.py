@@ -439,8 +439,9 @@ def run(repo, pr_number, dry_run=False, force=False):
         usage.note_head(head_sha)
     if truncated:
         kept = raw.get("findings")
-        print("[ai_review] PR #{}: LLM output was cut at max_tokens; {} complete candidate(s) "
-              "kept".format(pr_number, len(kept) if isinstance(kept, list) else 0), file=sys.stderr)
+        # A GitHub Actions annotation (stdout): visible on the run, but the job stays green.
+        print("::warning::[ai_review] PR #{}: LLM output was cut at max_tokens; {} complete "
+              "candidate(s) kept".format(pr_number, len(kept) if isinstance(kept, list) else 0))
     findings, counts = validate_findings(raw, info)
     if not findings:
         print("[ai_review] PR #{}: no valid P1 candidates; no review posted".format(pr_number))

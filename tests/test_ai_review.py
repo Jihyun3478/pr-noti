@@ -1098,7 +1098,7 @@ def test_A_cut_inside_the_first_finding_posts_nothing_and_logs_the_cut(http, cap
     text = two_finding_text()[:60]
     code, record, out, err = cut_run(http, text, capsys)
     assert code == 0 and "review" not in record
-    assert "LLM output was cut at max_tokens; 0 complete candidate(s) kept" in err
+    assert "::warning::[ai_review] PR #12: LLM output was cut at max_tokens; 0 complete candidate(s) kept" in out
     assert "stop_reason=max_tokens" in err
     assert "candidates=0 valid=0 posted=0" in err
 
@@ -1108,7 +1108,7 @@ def test_B_first_finding_complete_then_cut_posts_the_first_one(http, capsys):
     assert code == 0
     (comment,) = record["review"]["comments"]
     assert comment["line"] == 11 and comment["body"].startswith("[AI P1]")
-    assert "1 complete candidate(s) kept" in err
+    assert "1 complete candidate(s) kept" in out
     assert "candidates=1 valid=1 posted=1" in err
 
 
@@ -1116,13 +1116,13 @@ def test_C_fenced_json_cut_follows_the_same_rule(http, capsys):
     text = "```json\n" + first_complete_second_cut()
     code, record, out, err = cut_run(http, text, capsys)
     assert code == 0 and len(record["review"]["comments"]) == 1
-    assert "1 complete candidate(s) kept" in err
+    assert "1 complete candidate(s) kept" in out
 
 
 def test_D_complete_json_at_max_tokens_is_posted_and_the_cut_is_logged(http, capsys):
     code, record, out, err = cut_run(http, two_finding_text(), capsys)
     assert code == 0 and len(record["review"]["comments"]) == 2
-    assert "LLM output was cut at max_tokens; 2 complete candidate(s) kept" in err
+    assert "::warning::[ai_review] PR #12: LLM output was cut at max_tokens; 2 complete candidate(s) kept" in out
 
 
 def test_a_salvaged_finding_still_has_to_pass_the_normal_validation(http, capsys):
@@ -1136,13 +1136,13 @@ def test_a_salvaged_finding_still_has_to_pass_the_normal_validation(http, capsys
 def test_a_normal_answer_is_unchanged_and_logs_no_cut(http, capsys):
     code, record, out, err = cut_run(http, two_finding_text(), capsys, stop_reason="end_turn")
     assert code == 0 and len(record["review"]["comments"]) == 2
-    assert "cut at max_tokens" not in err
+    assert "cut at max_tokens" not in err + out and "::warning::" not in out
 
 
 def test_broken_json_without_a_cut_still_fails_with_exit_1(http, capsys):
     code, record, out, err = cut_run(http, two_finding_text()[:60], capsys, stop_reason="end_turn")
     assert code == 1 and "review" not in record
-    assert "not valid JSON" in err and "cut at max_tokens" not in err
+    assert "not valid JSON" in err and "cut at max_tokens" not in err + out and "::warning::" not in out
 
 
 # ---- salvage_findings itself -----------------------------------------------------------
@@ -1175,3 +1175,40 @@ def test_non_object_items_are_salvaged_but_dropped_by_validation(http, capsys):
     code, record, out, err = cut_run(http, '{"findings": [42, "text", ' + json.dumps(finding()) + ', {"p', capsys)
     assert len(record["review"]["comments"]) == 1
     assert "candidates=3 valid=1" in err and "invalid=2" in err
+
+
+# ---- a cut is a warning, not a failure ----------------------------------------------
+
+def test_a_cut_answer_exits_zero_with_a_warning_annotation_on_its_own_line(http, capsys):
+    code, record, out, err = cut_run(http, first_complete_second_cut(), capsys)
+    assert code == 0
+    warnings = [l for l in out.splitlines() if l.startswith("::warning::")]
+    assert len(warnings) == 1 and "error" not in out.lower().replace("::warning::", "")
+    assert "::error" not in out + err
+
+
+def test_the_warning_has_counts_only(http, capsys):
+    text = first_complete_second_cut().replace("SQL 문자열 결합", "SECRET_TITLE_TEXT")
+    code, record, out, err = cut_run(http, text, capsys)
+    (warning,) = [l for l in out.splitlines() if l.startswith("::warning::")]
+    for leaked in ("src/A.java", "SECRET_TITLE_TEXT", "SELECT", "repo.save"):
+        assert leaked not in warning
+    assert_no_secrets(out, err)
+
+
+def test_a_cut_answer_in_dry_run_warns_and_writes_nothing(http, capsys):
+    record = {}
+    e2e_handler(http, record, llm_text=first_complete_second_cut(), stop_reason="max_tokens")
+    assert ar.main(["--repo", REPO, "--pr", "12", "--dry-run"]) == 0
+    out, err = capsys.readouterr()
+    assert "::warning::" in out and "review" not in record
+    assert all(c["method"] == "GET" or "anthropic" in c["url"] for c in http.calls)
+
+
+@pytest.mark.parametrize("text,stop", [
+    ("not json", "end_turn"), ('{"findings": "x" ', "end_turn"), ("[1, 2]", "end_turn"),
+    ('{"other": 1}', "end_turn"),
+])
+def test_every_other_json_problem_still_exits_one(http, capsys, text, stop):
+    code, record, out, err = cut_run(http, text, capsys, stop_reason=stop)
+    assert code == 1 and "review" not in record and "::warning::" not in out
