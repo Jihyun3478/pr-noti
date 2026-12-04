@@ -331,3 +331,22 @@ def test_token_never_appears_in_errors_or_logs(http, capsys, caplog):
         str(exc_info.value), repr(exc_info.value),
         str(exc_info_404.value), str(exc_info_net.value),
     )
+
+
+# ---- review endpoints (used by tools.ai_review) -------------------------
+
+def test_list_review_comments_and_reviews_use_the_pulls_endpoints(http):
+    http.queue(FakeResponse(200, [{"id": 1}]), FakeResponse(200, [{"id": 2}]))
+    assert github.list_review_comments("me/sandbox", 12) == [{"id": 1}]
+    assert github.list_reviews("me/sandbox", 12) == [{"id": 2}]
+    assert [c["url"] for c in http.calls] == [
+        "https://api.github.com/repos/me/sandbox/pulls/12/comments",
+        "https://api.github.com/repos/me/sandbox/pulls/12/reviews"]
+    assert all(c["method"] == "GET" for c in http.calls)
+
+
+def test_trusted_author_defaults_and_follows_the_env_override(monkeypatch):
+    monkeypatch.delenv("PR_NOTI_STATE_AUTHOR", raising=False)
+    assert github.trusted_author() == "github-actions[bot]"
+    monkeypatch.setenv("PR_NOTI_STATE_AUTHOR", " Me ")
+    assert github.trusted_author() == "me"

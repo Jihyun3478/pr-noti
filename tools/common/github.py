@@ -194,6 +194,15 @@ def list_issue_comments(repo, pr):
     return paginate("/repos/{}/issues/{}/comments".format(repo, pr))
 
 
+def list_review_comments(repo, pr):
+    """Inline review comments of every author (humans and bots)."""
+    return paginate("/repos/{}/pulls/{}/comments".format(repo, pr))
+
+
+def list_reviews(repo, pr):
+    return paginate("/repos/{}/pulls/{}/reviews".format(repo, pr))
+
+
 def graphql(query, variables=None):
     """Run a read-only GraphQL query. Mutations are refused: GraphQL is always sent
     as POST, so this guard keeps "read-only" experiments genuinely read-only."""
@@ -205,6 +214,25 @@ def graphql(query, variables=None):
         messages = "; ".join(str(err.get("message", "unknown")) for err in payload["errors"])
         raise GitHubError("GraphQL error: " + messages, body=payload)
     return payload.get("data", {})
+
+
+# --------------------------------------------------------------------------
+# Write endpoints
+# --------------------------------------------------------------------------
+
+def create_review(repo, pr, commit_id, body, comments):
+    """Submit ONE review made of inline comments. The event is always COMMENT: there is
+    deliberately no parameter for it, so this client cannot approve or request changes.
+
+    `comments` items: {"path", "line", "side", "body"}. `commit_id` pins the comments to
+    the commit they were written against.
+    """
+    return request("POST", "/repos/{}/pulls/{}/reviews".format(repo, pr), json_body={
+        "commit_id": commit_id,
+        "body": body,
+        "event": "COMMENT",
+        "comments": comments,
+    })
 
 
 # --------------------------------------------------------------------------
@@ -238,8 +266,8 @@ def parse_state_body(body):
     return state if isinstance(state, dict) else None
 
 
-def _state_author():
-    """Login whose comments are trusted as state (default: the Actions bot)."""
+def trusted_author():
+    """Login whose comments and reviews are trusted (default: the Actions bot)."""
     configured = (os.environ.get(STATE_AUTHOR_ENV) or "").strip()
     return (configured or DEFAULT_STATE_AUTHOR).casefold()
 
@@ -248,7 +276,7 @@ def _find_state_comment(repo, pr):
     """Return (comment_id, state) of the oldest state comment written by the trusted
     author, or (None, {}). Marked comments from anyone else are ignored, so a forged
     comment can neither suppress notifications nor inject state."""
-    trusted = _state_author()
+    trusted = trusted_author()
     for comment in list_issue_comments(repo, pr):
         if STATE_MARKER in (comment.get("body") or ""):
             author = ((comment.get("user") or {}).get("login") or "").casefold()
