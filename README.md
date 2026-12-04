@@ -36,6 +36,24 @@
 - P1 기준은 `review_rules/p1.md`(템플릿)를 채워서 조정한다.
 - 로컬에서 개인 토큰으로 중복 실행 방지를 시험하려면 `PR_NOTI_STATE_AUTHOR`를 본인 로그인으로 설정한다.
 
+## LLM 비용 관리
+
+모든 LLM 호출은 `tools/common/llm.py`를 거치고, 아래 규칙으로 토큰을 아낍니다.
+
+| 규칙 | 내용 |
+| --- | --- |
+| 호출 전 건너뛰기 | draft PR, 봇이 만든 PR(`user.type == "Bot"` 또는 `[bot]`), 문서/설정 파일만 바뀐 PR, 같은 head SHA로 이미 처리한 PR |
+| 입력 제외 | 락 파일, 생성 파일, 바이너리, 이미지, 스냅샷(`__snapshots__`, `.snap`), minified/sourcemap. 제외한 파일 수만 로그에 남기고 경로는 남기지 않습니다 |
+| 요약 재시도 | 요약이 없거나(폴백) 마지막 요약 시점 대비 변경 줄 수(추가+삭제)가 N% 이상 달라졌을 때만. N은 `config/llm.yml`의 `resummary_change_percent`(기본 30) |
+| 호출 상한 | 모든 호출에 `max_tokens`가 필수입니다. 리뷰 코멘트는 최대 5개, 요약 길이도 상한이 있습니다 |
+| 재시도 | 429와 5xx만 최대 1회. 400(크레딧 부족 등)·401·타임아웃·JSON 파싱 실패는 다시 묻지 않습니다 |
+| 사용량 기록 | 응답의 `usage`(입력/출력 토큰)를 호출마다 stderr에 남기고, 도구가 끝날 때 PR 코멘트(`<!-- gh-noti:usage:도구 -->`, 도구별 1개)에 누적합니다. 건너뛴 횟수와 사유도 함께 저장합니다 |
+
+- 문서/설정 판정은 `.md .txt .rst .yml .yaml .json .toml .properties` 등과 `docs/`, `.github/`입니다. `.xml`, `.sql`은 코드로 봅니다.
+- 문서/설정만 바뀐 PR은 AI 리뷰를 하지 않습니다. 설정 파일의 비밀값 노출 같은 문제는 AI 리뷰가 잡지 못합니다.
+- 사용량 코멘트 쓰기에 실패해도 도구는 실패하지 않습니다(로그만 남김). `--dry-run`은 아무것도 쓰지 않습니다.
+- 주간 리포트의 "PR당 평균 토큰"은 그 주에 머지된 모든 PR로 나눕니다(LLM을 쓰지 않은 PR은 0). 누적값은 PR 생애 전체이므로, 그 주 이전에 쓴 토큰도 머지 시점에 합산됩니다.
+
 ## 주간 측정 리포트 (`tools.weekly_metrics`)
 - `python -m tools.weekly_metrics --repo OWNER/NAME --dry-run`: 지난 7일간 `--base`(기본 `backend-dev`)로 머지된 PR의 지표를 계산해 Slack payload만 출력한다. GitHub에는 GET만 보낸다.
 - `--since/--until YYYY-MM-DD`: KST 기준, 둘 다 해당 날짜를 포함한다.
