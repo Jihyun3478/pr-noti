@@ -912,7 +912,7 @@ def test_the_no_diff_skip_is_logged_with_no_paths(env, monkeypatch, tmp_path, ca
     pr_summary.run(REPO, 12, channel=CHANNEL)
     err = capsys.readouterr().err
     assert "[pr_summary] LLM call skipped: no_reviewable_diff" in err
-    assert "excluded 2 of 2 file(s) from LLM input (extra=1, lockfile=1)" in err
+    assert err.count("excluded 2 of 2 file(s) from LLM input (extra=1, lockfile=1)") == 1
     assert "secretdir" not in err and "Hidden" not in err and "yarn.lock" not in err
 
 

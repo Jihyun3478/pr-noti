@@ -1420,7 +1420,7 @@ def test_the_no_diff_skip_logs_counts_only(env, monkeypatch, tmp_path, capsys):
     run()
     out, err = capsys.readouterr()
     assert "[ai_review] LLM call skipped: no_reviewable_diff" in err
-    assert "excluded 2 of 2 file(s) from LLM input (extra=1, lockfile=1)" in err
+    assert err.count("excluded 2 of 2 file(s) from LLM input (extra=1, lockfile=1)") == 1
     for text in (out, err):
         assert "secretdir" not in text and "Hidden" not in text and "yarn.lock" not in text
 
