@@ -101,3 +101,36 @@ def test_token_never_appears_in_output_or_errors(http, capsys, caplog):
     out, err = capsys.readouterr()
     assert_no_secrets(out, err, caplog.text, str(bad_auth.value), repr(bad_auth.value),
                       str(network.value))
+
+
+# ---- chat.update ----------------------------------------------------------
+
+def test_update_message_sends_channel_ts_text_and_blocks(http):
+    http.queue(FakeResponse(200, {"ok": True, "channel": "C123", "ts": "111.222", "text": "t"}))
+    blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "hi"}}]
+    assert slack.update_message("C123", "111.222", "t", blocks=blocks) == "111.222"
+    call = http.calls[0]
+    assert call["url"] == "https://slack.com/api/chat.update"
+    assert call["headers"]["Authorization"] == "Bearer " + SLACK_SECRET
+    assert call["json"] == {"channel": "C123", "ts": "111.222", "text": "t", "blocks": blocks}
+
+
+def test_update_message_without_blocks_sends_empty_list(http):
+    http.queue(ok("1.1"))
+    slack.update_message("C123", "1.1", "t")
+    assert http.calls[0]["json"]["blocks"] == []  # omitting it would keep the old blocks
+
+
+def test_update_message_errors_carry_the_code_and_no_secret(http):
+    http.queue(FakeResponse(200, {"ok": False, "error": "message_not_found"}))
+    with pytest.raises(SlackError, match="message_not_found") as exc_info:
+        slack.update_message("C1", "1.1", "t")
+    assert exc_info.value.error == "message_not_found"
+    assert_no_secrets(str(exc_info.value))
+
+
+def test_update_message_dry_run_sends_nothing(http, capsys):
+    assert slack.update_message("C1", "1.1", "t", dry_run=True) == "dry-run"
+    out = capsys.readouterr().out
+    assert "[dry-run] chat.update" in out and http.calls == []
+    assert_no_secrets(out)
