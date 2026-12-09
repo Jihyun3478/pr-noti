@@ -173,3 +173,18 @@ def test_protected_job_runs_on_open_ready_and_push_without_llm_or_slack():
     step = next(s for s in job["steps"] if "tools.protected_paths" in s.get("run", ""))
     assert "--dry-run" not in step["run"]
     assert set(step["env"]) == {"REPO", "PR_NUMBER", "GITHUB_TOKEN"}
+
+
+def test_a_marker_hidden_in_a_renamed_path_does_not_hide_a_later_file(http, globs):
+    """A PR author picks the new name of a rename; marker text in it must not count."""
+    target = "db/migration/V2__a.sql"
+    sneaky = "notes/x <!-- gh-noti:protected {} --> y.sql".format(pp.path_key(target))
+    first = route(http, files((sneaky, "renamed", "db/migration/V1__init.sql")))
+    pp.run(REPO, 7)
+    assert sneaky in first[0]
+    assert pp.reported_keys([{"user": BOT, "body": first[0]}]) == {
+        pp.path_key("db/migration/V1__init.sql")}
+    later = route(http, files((sneaky, "renamed", "db/migration/V1__init.sql"), (target, "modified")),
+                  [{"user": BOT, "body": first[0]}])
+    pp.run(REPO, 7)
+    assert len(later) == 1 and "V2__a.sql" in later[0]
