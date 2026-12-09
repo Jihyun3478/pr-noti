@@ -48,3 +48,11 @@ diff_exclude_extra_globs: []
 # PR that only changes it is still summarized and reviewed.
 #   example: ["*application*.yml", "*application*.yaml", "src/main/resources/*"]
 skip_exempt_globs: []
+
+# protected_path_globs: paths whose existing files must never change (optional, default []).
+# When a PR deletes, modifies or renames such a file (GitHub file status removed, modified,
+# changed or renamed-from), tools/protected_paths.py leaves one comment line per file on the PR,
+# once per file. Adding a new file there is fine. No LLM is involved, so it also catches a file
+# deleted in full, which the AI review cannot see (it only reads added lines).
+#   example: ["src/main/resources/db/migration/V*.sql"]
+protected_path_globs: []

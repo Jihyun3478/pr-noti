@@ -159,3 +159,31 @@ def test_broken_or_non_mapping_files_give_empty_lists(tmp_path, text):
 def test_missing_file_gives_empty_lists_with_a_warning(tmp_path, capsys):
     assert settings.diff_filter_globs(tmp_path / "nope.yml") == {"exclude_extra": [], "skip_exempt": []}
     assert "extra path filters are off" in capsys.readouterr().err
+
+
+# ---- protected paths ----------------------------------------------------------------
+
+def test_shipped_config_has_no_protected_paths():
+    assert settings.protected_path_globs() == []
+
+
+def test_protected_paths_are_read(tmp_path):
+    path = write(tmp_path, "protected_path_globs: ['db/migration/V*.sql']\n")
+    assert settings.protected_path_globs(path) == ["db/migration/V*.sql"]
+
+
+@pytest.mark.parametrize("text", ["", "other: 1\n", "protected_path_globs:\n", "protected_path_globs: []\n"])
+def test_absent_or_empty_protected_paths_are_off_without_a_warning(tmp_path, capsys, text):
+    assert settings.protected_path_globs(write(tmp_path, text)) == []
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("value", ["'*.sql'", "3", "true", "{a: 1}", "[1]", "['ok', '']"])
+def test_bad_protected_paths_are_ignored_with_a_warning(tmp_path, capsys, value):
+    assert settings.protected_path_globs(write(tmp_path, "protected_path_globs: {}\n".format(value))) == []
+    assert "protected_path_globs must be a list of non-empty strings" in capsys.readouterr().err
+
+
+def test_missing_file_turns_the_protected_path_check_off(tmp_path, capsys):
+    assert settings.protected_path_globs(tmp_path / "nope.yml") == []
+    assert "protected path check is off" in capsys.readouterr().err
