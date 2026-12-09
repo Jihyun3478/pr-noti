@@ -36,6 +36,12 @@
 - P1 기준은 `review_rules/p1.md`(템플릿)를 채워서 조정한다.
 - 로컬에서 개인 토큰으로 중복 실행 방지를 시험하려면 `PR_NOTI_STATE_AUTHOR`를 본인 로그인으로 설정한다.
 
+## 보호 경로 검사 (`tools.protected_paths`)
+- `config/llm.yml`의 `protected_path_globs`에 맞는 기존 파일을 PR이 삭제·수정·이름 변경하면, 파일마다 한 줄씩 PR 코멘트를 남긴다. 새 파일 추가는 대상이 아니다. 예: 적용된 DB 마이그레이션 `*/db/migration/V*.sql`.
+- LLM 없이 GitHub 변경 파일 상태(`removed`, `modified`, `changed`, `renamed`의 이전 경로)만 본다. 그래서 AI 리뷰가 못 보는 "파일 전체 삭제"(추가된 줄이 없음)도 잡는다.
+- draft가 아닌 PR의 생성, ready 전환, 새 푸시마다 돌고, 같은 파일은 PR당 한 번만 알린다. 목록이 비어 있으면 아무것도 하지 않는다.
+- `python -m tools.protected_paths --repo OWNER/NAME --pr N --dry-run`: 남길 코멘트만 출력한다(GitHub에는 GET만 보낸다).
+
 ## LLM 비용 관리
 
 모든 LLM 호출은 `tools/common/llm.py`를 거치고, 아래 규칙으로 토큰을 아낍니다.

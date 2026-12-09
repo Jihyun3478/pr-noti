@@ -50,7 +50,7 @@ def test_nothing_starts_while_the_variable_is_empty_or_unset(name, job_id, job, 
 
 def test_pr_noti_jobs_need_the_prs_base_branch_to_equal_the_variable():
     wf = load_workflow("pr-noti.yml")
-    assert set(wf["jobs"]) == {"summary", "commits", "followup", "ai-review"}
+    assert set(wf["jobs"]) == {"summary", "commits", "followup", "ai-review", "protected"}
     for job_id, job in wf["jobs"].items():
         assert "github.event.pull_request.base.ref == vars.TARGET_BASE_BRANCH" in " ".join(job["if"].split())
         for context in contexts():
@@ -61,8 +61,8 @@ def test_pr_noti_jobs_need_the_prs_base_branch_to_equal_the_variable():
 
 
 @pytest.mark.parametrize("target,base,expected", [
-    ("main", "main", {"summary", "ai-review"}),               # sandbox
-    ("backend-dev", "backend-dev", {"summary", "ai-review"}),  # team repo
+    ("main", "main", {"summary", "ai-review", "protected"}),  # sandbox
+    ("backend-dev", "backend-dev", {"summary", "ai-review", "protected"}),  # team repo
     ("backend-dev", "frontend-dev", set()),
     ("backend-dev", "main", set()),
 ])
