@@ -74,7 +74,7 @@ def env(monkeypatch):
     def get_pr(repo, pr):
         e.log.append("get_pr")
         index = min(e.log.count("get_pr") - 1, len(e.heads) - 1)
-        return {**e.pr, "head": {"sha": e.heads[index]}}
+        return {**e.pr, "head": {**(e.pr.get("head") or {}), "sha": e.heads[index]}}
 
     def list_review_comments(repo, pr):
         e.log.append("comments")
@@ -304,6 +304,23 @@ def test_skip_ai_label_is_skipped_before_any_cost(env):
 @pytest.mark.parametrize("assoc", ["NONE", "CONTRIBUTOR", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN", None])
 def test_non_member_author_is_skipped(env, assoc):
     env.pr["author_association"] = assoc
+    run()
+    assert nothing_happened(env) and env.log == ["get_pr"]
+
+
+def test_private_org_member_on_a_branch_of_the_same_repo_is_reviewed(env):
+    """A private org member reads as CONTRIBUTOR to the Actions token; the branch being in
+    the base repo shows write access."""
+    env.pr.update({"author_association": "CONTRIBUTOR",
+                   "head": {"sha": HEAD, "repo": {"id": 7}}, "base": {"repo": {"id": 7}}})
+    run()
+    assert len(env.created) == 1
+
+
+@pytest.mark.parametrize("head_repo", [{"id": 8}, None, {}, {"id": "7"}, {"id": True}])
+def test_contributor_from_a_fork_or_unknown_repo_is_still_skipped(env, head_repo):
+    env.pr.update({"author_association": "CONTRIBUTOR",
+                   "head": {"sha": HEAD, "repo": head_repo}, "base": {"repo": {"id": 7}}})
     run()
     assert nothing_happened(env) and env.log == ["get_pr"]
 
