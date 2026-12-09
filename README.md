@@ -33,6 +33,7 @@
 ## AI 리뷰 (`tools.ai_review`)
 - `python -m tools.ai_review --repo OWNER/NAME --pr N --dry-run`: 올릴 리뷰 payload만 출력한다. GitHub에는 GET만 보낸다(LLM 호출은 한다).
 - `--force`: 이미 `[AI P1]` 리뷰가 있어도 다시 실행한다. `skip-ai` 라벨, 멤버 여부, draft 검사는 `--force`로도 건너뛰지 않는다.
+- 멤버 여부: 작성자가 OWNER, MEMBER, COLLABORATOR이거나, PR 브랜치가 같은 레포에 있으면 리뷰한다. 조직 멤버십이 비공개인 사람은 Actions 토큰에 CONTRIBUTOR로 보이기 때문이다. 외부 fork PR은 건너뛴다.
 - P1 기준은 `review_rules/p1.md`(템플릿)를 채워서 조정한다.
 - 로컬에서 개인 토큰으로 중복 실행 방지를 시험하려면 `PR_NOTI_STATE_AUTHOR`를 본인 로그인으로 설정한다.
 
